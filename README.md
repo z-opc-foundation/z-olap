@@ -116,7 +116,7 @@ FROM 表
 
 - 不提供：分布式/多副本、JOIN、子查询、二级索引、点更新/删除单行、事务隔离级别、并行查询。
 - 查询只扫内存行与列式段，聚合在单线程完成；段级裁剪仅基于分区与列 `min/max/nullCount`。
-- 未在 Maven Central 发布前仅通过源码构建使用。
+- 已发布 Maven Central：`io.github.yuku123:z-olap:1.0.0`（子模块 `z-olap-core`）。
 
 ## 构建与测试
 
