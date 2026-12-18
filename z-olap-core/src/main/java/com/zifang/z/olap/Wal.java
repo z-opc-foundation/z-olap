@@ -1,0 +1,261 @@
+package com.zifang.z.olap;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
+import java.util.zip.CRC32;
+
+/**
+ * 追加写 WAL：帧格式 [magic][payloadLen][crc32][payload]。
+ * 打开时重放并截断崩溃产生的半截/损坏尾帧。
+ */
+final class Wal implements Closeable {
+    static final int MAGIC = 0x5A4F4C57; // ZOLW
+    private static final int MAX_FRAME = 256 * 1024 * 1024;
+
+    private final Path file;
+    private final boolean sync;
+    private OutputStream out;
+    private long bytes;
+
+    Wal(Path file, boolean sync) {
+        this.file = file;
+        this.sync = sync;
+    }
+
+    long bytes() {
+        return bytes;
+    }
+
+    void append(TableSchema schema, List<Object[]> rows) {
+        if (rows.isEmpty()) return;
+        byte[] payload = encodePayload(schema, rows);
+        CRC32 crc = new CRC32();
+        crc.update(payload);
+        try {
+            if (out == null) {
+                Files.createDirectories(file.getParent());
+                out = new BufferedOutputStream(new FileOutputStream(file.toFile(), true), 64 * 1024);
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.writeInt(MAGIC);
+            d.writeInt(payload.length);
+            d.writeInt((int) crc.getValue());
+            d.write(payload);
+            d.flush();
+            if (sync && out instanceof BufferedOutputStream bo) {
+                // FileOutputStream 的 FD 在 BufferedOutputStream 下不可直达；走 flush 后 fsync 由 close 或单独通道保证
+                bo.flush();
+            }
+            bytes += 12L + payload.length;
+            if (sync) {
+                forceFile();
+            }
+        } catch (IOException e) {
+            throw new OlapException("写 WAL 失败: " + file, e);
+        }
+    }
+
+    private void forceFile() throws IOException {
+        try (FileOutputStream fos = new FileOutputStream(file.toFile(), true)) {
+            fos.getFD().sync();
+        }
+    }
+
+    private static byte[] encodePayload(TableSchema schema, List<Object[]> rows) {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(256 + rows.size() * 64);
+        try (DataOutputStream out = new DataOutputStream(bos)) {
+            Binary.writeString(out, schema.name());
+            out.writeInt(rows.size());
+            List<ColumnDef> columns = schema.columns();
+            for (Object[] row : rows) {
+                for (int c = 0; c < columns.size(); c++) {
+                    Object value = row[c];
+                    if (value == null) {
+                        out.writeBoolean(false);
+                        continue;
+                    }
+                    out.writeBoolean(true);
+                    ColumnType type = columns.get(c).type();
+                    switch (type) {
+                        case STRING:
+                            Binary.writeString(out, (String) value);
+                            break;
+                        case LONG:
+                        case TIMESTAMP:
+                            out.writeLong(((Number) value).longValue());
+                            break;
+                        case DOUBLE:
+                            out.writeDouble(((Number) value).doubleValue());
+                            break;
+                        case BOOLEAN:
+                            out.writeBoolean((Boolean) value);
+                            break;
+                        default:
+                            throw new OlapException("未知列类型: " + type);
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new OlapException("WAL 编码失败", e);
+        }
+        return bos.toByteArray();
+    }
+
+    /**
+     * 重放 WAL 到内存表，返回有效字节数并截断尾部的半截/损坏帧。
+     */
+    long replay(Function<String, TableSchema> schemas, BiConsumer<TableSchema, List<Object[]>> sink) {
+        if (!Files.exists(file)) return 0;
+        long lastGood = 0;
+        try (InputStream raw = Files.newInputStream(file);
+             DataInputStream in = new DataInputStream(new BufferedInputStream(raw))) {
+            while (true) {
+                int magic;
+                try {
+                    magic = in.readInt();
+                } catch (EOFException e) {
+                    break;
+                }
+                int payloadLen;
+                int expectedCrc;
+                try {
+                    payloadLen = in.readInt();
+                    expectedCrc = in.readInt();
+                } catch (EOFException e) {
+                    break;
+                }
+                if (magic != MAGIC || payloadLen < 0 || payloadLen > MAX_FRAME) {
+                    break;
+                }
+                byte[] payload = new byte[payloadLen];
+                int read = in.readNBytes(payload, 0, payloadLen);
+                if (read < payloadLen) {
+                    break;
+                }
+                CRC32 crc = new CRC32();
+                crc.update(payload);
+                if ((int) crc.getValue() != expectedCrc) {
+                    break;
+                }
+                TableSchema schema;
+                List<Object[]> rows;
+                try {
+                    Decoded decoded = decodePayload(payload, schemas);
+                    schema = decoded.schema;
+                    rows = decoded.rows;
+                } catch (RuntimeException | IOException e) {
+                    break;
+                }
+                sink.accept(schema, rows);
+                lastGood += 12L + payloadLen;
+            }
+        } catch (IOException e) {
+            throw new OlapException("读 WAL 失败: " + file, e);
+        }
+        try {
+            long size = Files.size(file);
+            if (size > lastGood) {
+                try (FileOutputStream fos = new FileOutputStream(file.toFile(), true)) {
+                    fos.getChannel().truncate(lastGood);
+                    if (sync) fos.getFD().sync();
+                }
+            }
+            bytes = lastGood;
+        } catch (IOException e) {
+            throw new OlapException("截断 WAL 失败: " + file, e);
+        }
+        return lastGood;
+    }
+
+    private static final class Decoded {
+        final TableSchema schema;
+        final List<Object[]> rows;
+
+        Decoded(TableSchema schema, List<Object[]> rows) {
+            this.schema = schema;
+            this.rows = rows;
+        }
+    }
+
+    private static Decoded decodePayload(byte[] payload, Function<String, TableSchema> schemas) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
+        String table = Binary.readString(in);
+        TableSchema schema = table == null ? null : schemas.apply(table);
+        if (schema == null) throw new IOException("WAL 中的表不存在: " + table);
+        int rowCount = in.readInt();
+        if (rowCount < 0) throw new IOException("WAL 行数非法");
+        List<Object[]> rows = new ArrayList<>(rowCount);
+        List<ColumnDef> columns = schema.columns();
+        for (int r = 0; r < rowCount; r++) {
+            Object[] row = new Object[columns.size()];
+            for (int c = 0; c < columns.size(); c++) {
+                if (!in.readBoolean()) {
+                    row[c] = null;
+                    continue;
+                }
+                ColumnType type = columns.get(c).type();
+                switch (type) {
+                    case STRING:
+                        row[c] = Binary.readString(in);
+                        break;
+                    case LONG:
+                    case TIMESTAMP:
+                        row[c] = in.readLong();
+                        break;
+                    case DOUBLE:
+                        row[c] = in.readDouble();
+                        break;
+                    case BOOLEAN:
+                        row[c] = in.readBoolean();
+                        break;
+                    default:
+                        throw new IOException("未知列类型: " + type);
+                }
+            }
+            rows.add(row);
+        }
+        return new Decoded(schema, rows);
+    }
+
+    void truncate() {
+        try {
+            close();
+            if (Files.exists(file)) {
+                try (FileOutputStream fos = new FileOutputStream(file.toFile(), false)) {
+                    fos.getChannel().truncate(0);
+                    if (sync) fos.getFD().sync();
+                }
+            }
+            bytes = 0;
+        } catch (IOException e) {
+            throw new OlapException("清空 WAL 失败: " + file, e);
+        }
+    }
+
+    @Override
+    public void close() {
+        if (out != null) {
+            try {
+                out.close();
+            } catch (IOException ignored) {
+            }
+            out = null;
+        }
+    }
+}

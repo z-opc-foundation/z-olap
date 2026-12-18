@@ -1,0 +1,326 @@
+package com.zifang.z.olap;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class OlapDbTest {
+
+    private static TableSchema logsSchema() {
+        return TableSchema.builder("logs")
+                .column("ts", ColumnType.TIMESTAMP, false)
+                .column("level", ColumnType.STRING)
+                .column("service", ColumnType.STRING)
+                .column("latency", ColumnType.DOUBLE)
+                .column("status", ColumnType.LONG)
+                .column("ok", ColumnType.BOOLEAN)
+                .partitionBy("ts", 3_600_000L)
+                .build();
+    }
+
+    private static Map<String, Object> log(long ts, String level, String service, Double latency,
+                                           Long status, Boolean ok) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("ts", ts);
+        row.put("level", level);
+        row.put("service", service);
+        row.put("latency", latency);
+        row.put("status", status);
+        row.put("ok", ok);
+        return row;
+    }
+
+    private static TableSchema kvSchema() {
+        return TableSchema.builder("kv")
+                .column("k", ColumnType.STRING, false)
+                .column("v", ColumnType.LONG)
+                .build();
+    }
+
+    @Test
+    void creates_and_manages_tables() {
+        try (OlapDb db = OlapDb.inMemory()) {
+            db.createTable(kvSchema());
+            assertTrue(db.hasTable("kv"));
+            assertFalse(db.hasTable("missing"));
+            assertEquals(List.of("kv"), db.tables());
+            assertEquals(2, db.tableSchema("kv").columns().size());
+            assertThrows(OlapException.class, () -> db.createTable(kvSchema()));
+            db.createTableIfNotExists(kvSchema());
+            db.dropTable("KV");
+            assertFalse(db.hasTable("kv"));
+            assertThrows(OlapException.class, () -> db.dropTable("kv"));
+        }
+    }
+
+    @Test
+    void schema_validation_rejects_bad_definitions() {
+        assertThrows(OlapException.class, () -> TableSchema.builder(" ").column("a", ColumnType.LONG).build());
+        assertThrows(OlapException.class, () -> TableSchema.builder("t").build());
+        assertThrows(OlapException.class, () -> TableSchema.builder("t")
+                .column("a", ColumnType.LONG).column("A", ColumnType.STRING).build());
+        assertThrows(OlapException.class, () -> TableSchema.builder("t")
+                .column("a", ColumnType.STRING).partitionBy("a", 1000).build());
+        assertThrows(OlapException.class, () -> TableSchema.builder("t")
+                .column("a", ColumnType.LONG).partitionBy("missing", 1000).build());
+        assertThrows(OlapException.class, () -> TableSchema.builder("t")
+                .column("a", ColumnType.LONG).partitionBy("a", 0).build());
+        assertNotNull(ColumnType.parse("varchar"));
+        assertEquals(ColumnType.LONG, ColumnType.parse("BIGINT"));
+        assertEquals(ColumnType.DOUBLE, ColumnType.parse("float"));
+        assertEquals(ColumnType.TIMESTAMP, ColumnType.parse("datetime"));
+        assertThrows(OlapException.class, () -> ColumnType.parse("blob"));
+    }
+
+    @Test
+    void append_coerces_types_and_enforces_constraints() {
+        try (OlapDb db = OlapDb.inMemory()) {
+            db.createTable(logsSchema());
+            int n = db.appendBatch("logs", List.of(
+                    log(1_700_000_000_000L, "INFO", "api", 12.5d, 200L, true),
+                    log(1_700_000_100_000L, "ERROR", "api", 99.0d, 500L, false)));
+            assertEquals(2, n);
+            assertEquals(2, db.count("logs"));
+            assertEquals(1, db.partitions("logs").size());
+
+            Map<String, Object> missingNonNull = new LinkedHashMap<>();
+            missingNonNull.put("level", "INFO");
+            assertThrows(OlapException.class, () -> db.append("logs", missingNonNull));
+
+            Map<String, Object> unknown = new LinkedHashMap<>();
+            unknown.put("ts", 1_700_000_000_000L);
+            unknown.put("nope", 1);
+            assertThrows(OlapException.class, () -> db.append("logs", unknown));
+
+            Map<String, Object> wrongType = new LinkedHashMap<>();
+            wrongType.put("ts", 1_700_000_000_000L);
+            wrongType.put("level", 42);
+            assertThrows(OlapException.class, () -> db.append("logs", wrongType));
+
+            Map<String, Object> nullPartition = new LinkedHashMap<>();
+            nullPartition.put("level", "INFO");
+            assertThrows(OlapException.class, () -> db.append("logs", nullPartition));
+
+            Map<String, Object> dupKey = new LinkedHashMap<>();
+            dupKey.put("ts", 1_700_000_000_000L);
+            dupKey.put("ts ", 1_700_000_000_000L);
+            assertThrows(OlapException.class, () -> db.append("logs", dupKey));
+
+            assertThrows(OlapException.class, () -> db.append("missing", Map.of("k", "a")));
+            assertThrows(OlapException.class, () -> db.append("logs", null));
+            assertThrows(OlapException.class, () -> db.appendBatch("logs", null));
+            assertEquals(0, db.appendBatch("logs", List.of()));
+            assertEquals(2, db.count("logs"));
+        }
+    }
+
+    @Test
+    void in_memory_flush_is_noop_and_stats_track_writes() {
+        try (OlapDb db = OlapDb.inMemory()) {
+            db.createTable(kvSchema());
+            db.appendBatch("kv", List.of(row("a", 1L), row("b", 2L)));
+            db.flush();
+            assertEquals(2, db.count("kv"));
+            List<Map<String, Object>> rows = db.query("SELECT k, v FROM kv");
+            assertEquals(2, rows.size());
+            OlapStats stats = db.stats();
+            assertEquals(1, stats.tables());
+            assertEquals(2, stats.rows());
+            assertEquals(2, stats.memoryRows());
+            assertEquals(1, stats.queries());
+            assertEquals(2, stats.ingestedRows());
+            db.compact("kv");
+            assertEquals(2, db.count("kv"));
+            assertThrows(OlapException.class, () -> db.query(" "));
+        }
+    }
+
+    private static Map<String, Object> row(String k, long v) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("k", k);
+        m.put("v", v);
+        return m;
+    }
+
+    @Test
+    void flush_writes_columnar_segments_and_reopen_reads_them(@TempDir Path dir) {
+        TableSchema schema = logsSchema();
+        try (OlapDb db = OlapDb.open(dir)) {
+            db.createTable(schema);
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                rows.add(log(1_700_000_000_000L + i * 1000L,
+                        i % 3 == 0 ? "ERROR" : "INFO", "svc-" + (i % 2),
+                        i * 0.5, i % 2 == 0 ? 200L : 500L, i % 2 == 0));
+            }
+            db.appendBatch("logs", rows);
+            db.flush();
+            OlapStats stats = db.stats();
+            assertEquals(1, stats.segments());
+            assertEquals(200, stats.rows());
+            assertEquals(0, stats.memoryRows());
+            assertEquals(1, stats.flushes());
+            assertTrue(stats.segmentBytes() > 0);
+        }
+        try (OlapDb db = OlapDb.open(dir)) {
+            assertEquals(1, db.tables().size());
+            assertEquals(200, db.count("logs"));
+            assertEquals(1, db.partitions("logs").size());
+            List<Map<String, Object>> out = db.query(
+                    "SELECT level, COUNT(*) AS cnt, SUM(latency) AS total, MIN(latency) AS lo, MAX(latency) AS hi, "
+                            + "AVG(latency) AS avg FROM logs GROUP BY level ORDER BY level");
+            assertEquals(2, out.size());
+            assertEquals("ERROR", out.get(0).get("level"));
+            assertEquals(67L, out.get(0).get("cnt"));
+            assertEquals("INFO", out.get(1).get("level"));
+            assertEquals(133L, out.get(1).get("cnt"));
+            assertEquals(99.5, ((Number) out.get(1).get("hi")).doubleValue(), 0.001);
+            assertEquals(0.5, ((Number) out.get(1).get("lo")).doubleValue(), 0.001);
+        }
+    }
+
+    @Test
+    void wal_replays_unflushed_rows_and_truncates_corrupt_tail(@TempDir Path dir) throws Exception {
+        // 故意不 close，模拟进程崩溃时只有 WAL 落盘、内存未 flush
+        OlapDb crashed = OlapDb.open(dir);
+        crashed.createTable(kvSchema());
+        crashed.appendBatch("kv", List.of(row("a", 1L), row("b", 2L)));
+        Path wal = dir.resolve("wal.log");
+        assertTrue(Files.exists(wal));
+        Files.write(wal, "garbage-tail".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+
+        try (OlapDb recovered = OlapDb.open(dir)) {
+            assertEquals(2, recovered.count("kv"));
+            List<Map<String, Object>> rows = recovered.query("SELECT k, v FROM kv ORDER BY k");
+            assertEquals("a", rows.get(0).get("k"));
+            assertEquals(1L, rows.get(0).get("v"));
+            assertEquals("b", rows.get(1).get("k"));
+            // 重新追加仍可写入并重放
+            recovered.append("kv", row("c", 3L));
+            assertEquals(3, recovered.count("kv"));
+        }
+        try (OlapDb db = OlapDb.open(dir)) {
+            assertEquals(3, db.count("kv"));
+            assertEquals(3L, db.query("SELECT COUNT(*) AS cnt FROM kv").get(0).get("cnt"));
+        }
+    }
+
+    @Test
+    void compact_merges_segments_without_losing_rows(@TempDir Path dir) {
+        try (OlapDb db = OlapDb.open(dir)) {
+            db.createTable(logsSchema());
+            db.appendBatch("logs", List.of(
+                    log(1_700_000_000_000L, "INFO", "api", 1.0, 200L, true),
+                    log(1_700_000_010_000L, "INFO", "api", 2.0, 200L, true)));
+            db.flush();
+            db.appendBatch("logs", List.of(
+                    log(1_700_000_020_000L, "ERROR", "api", 3.0, 500L, false),
+                    log(1_700_000_030_000L, "INFO", "web", 4.0, 200L, true)));
+            db.flush();
+            int before = db.stats().segments();
+            assertTrue(before >= 2);
+            db.compact("logs");
+            assertEquals(1, db.stats().segments());
+            assertEquals(4, db.count("logs"));
+            assertEquals(4, db.query("SELECT * FROM logs").size());
+        }
+    }
+
+    @Test
+    void retention_removes_old_partitions_across_memory_and_segments(@TempDir Path dir) {
+        long hour = 3_600_000L;
+        long h1 = 1_700_000_000_000L / hour * hour;
+        long h2 = h1 + hour;
+        long h3 = h2 + hour;
+        try (OlapDb db = OlapDb.open(dir)) {
+            db.createTable(logsSchema());
+            db.append("logs", log(h1 + 1000, "INFO", "api", 1.0, 200L, true));
+            db.append("logs", log(h2 + 1000, "INFO", "api", 2.0, 200L, true));
+            db.flush();
+            db.append("logs", log(h3 + 1000, "INFO", "api", 3.0, 200L, true));
+            assertEquals(3, db.partitions("logs").size());
+            int removed = db.deletePartitionsBefore("logs", h2);
+            assertEquals(1, removed);
+            assertEquals(2, db.count("logs"));
+            assertEquals(2, db.partitions("logs").size());
+            assertEquals(2, db.query("SELECT * FROM logs").size());
+        }
+        try (OlapDb db = OlapDb.open(dir)) {
+            assertEquals(2, db.count("logs"), "deleted partition must not resurrect from WAL/segments");
+            List<Map<String, Object>> rows = db.query("SELECT ts FROM logs ORDER BY ts");
+            assertEquals(h2 + 1000, rows.get(0).get("ts"));
+            assertEquals(h3 + 1000, rows.get(1).get("ts"));
+        }
+    }
+
+    @Test
+    void stats_prune_segments_using_min_max_and_partition_statistics(@TempDir Path dir) {
+        try (OlapDb db = OlapDb.open(dir)) {
+            db.createTable(logsSchema());
+            db.appendBatch("logs", List.of(
+                    log(1_700_000_000_000L, "INFO", "api", 1.0, 200L, true),
+                    log(1_700_000_001_000L, "INFO", "api", 2.0, 200L, true),
+                    log(1_700_000_002_000L, "INFO", "api", 3.0, 200L, true)));
+            db.flush();
+            db.appendBatch("logs", List.of(
+                    log(1_700_010_000_000L, "ERROR", "api", 500.0, 500L, false),
+                    log(1_700_010_001_000L, "ERROR", "api", 600.0, 500L, false)));
+            db.flush();
+            assertEquals(2, db.stats().segments());
+
+            OlapStats before = db.stats();
+            List<Map<String, Object>> onlyBig = db.query("SELECT level FROM logs WHERE latency > 100");
+            assertEquals(2, onlyBig.size());
+            OlapStats after = db.stats();
+            assertTrue(after.scannedSegments() - before.scannedSegments() >= 1);
+            assertTrue(after.prunedSegments() - before.prunedSegments() >= 1,
+                    "segment with latency max 3 must be pruned for latency > 100");
+
+            long pruned = db.stats().prunedSegments();
+            List<Map<String, Object>> none = db.query("SELECT level FROM logs WHERE latency > 10000");
+            assertTrue(none.isEmpty());
+            assertTrue(db.stats().prunedSegments() - pruned >= 2);
+
+            List<Map<String, Object>> timeFiltered = db.query(
+                    "SELECT level FROM logs WHERE ts BETWEEN 1700000000000 AND 1700000002000");
+            assertEquals(3, timeFiltered.size());
+        }
+    }
+
+    @Test
+    void closing_twice_and_operations_after_close_throw() {
+        OlapDb db = OlapDb.inMemory();
+        db.createTable(kvSchema());
+        db.close();
+        db.close();
+        assertThrows(OlapException.class, () -> db.append("kv", row("x", 1L)));
+        assertThrows(OlapException.class, () -> db.query("SELECT * FROM kv"));
+    }
+
+    @Test
+    void unknown_table_and_column_operations_fail() {
+        try (OlapDb db = OlapDb.inMemory()) {
+            assertThrows(OlapException.class, () -> db.count("nope"));
+            assertThrows(OlapException.class, () -> db.partitions("nope"));
+            assertThrows(OlapException.class, () -> db.tableSchema("nope"));
+            assertThrows(OlapException.class, () -> db.compact("nope"));
+            assertThrows(OlapException.class, () -> db.deletePartitionsBefore("nope", 0));
+            db.createTable(kvSchema());
+            assertThrows(OlapException.class, () -> db.append("kv", Map.of("k", "a", "v", "bad")));
+        }
+    }
+}

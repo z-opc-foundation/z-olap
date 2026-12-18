@@ -1,0 +1,556 @@
+package com.zifang.z.olap;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
+
+/**
+ * z-olap 嵌入式列式分析与日志数仓入口。
+ *
+ * <p>数据按列写入压缩段文件（字典 / delta / 位图），写入先落 WAL；支持时间分区、段级 min/max 裁剪、
+ * SQL 子集分析查询、分区保留清理与按分区合并压缩。
+ */
+public final class OlapDb implements AutoCloseable {
+    private static final int CATALOG_MAGIC = 0x5A4F4C43; // ZOLC
+    private static final int CATALOG_VERSION = 1;
+
+    private final Path dir;
+    private final boolean memory;
+    private final boolean sync;
+    private final Path catalogFile;
+    private final Path segmentsRoot;
+    private final Path walFile;
+    private final Map<String, TableData> tables = new LinkedHashMap<>();
+    private final AtomicLong segmentSeq = new AtomicLong();
+    private final OlapStatsRecorder stats = new OlapStatsRecorder();
+    private Wal wal;
+    private boolean closed;
+
+    static final class TableData {
+        final TableSchema schema;
+        final Path dir;
+        final TreeMap<Long, List<Object[]>> mem = new TreeMap<>();
+        final TreeMap<Long, List<SegmentCodec.SegmentMeta>> segments = new TreeMap<>();
+
+        TableData(TableSchema schema, Path dir) {
+            this.schema = schema;
+            this.dir = dir;
+        }
+
+        long memoryRows() {
+            long n = 0;
+            for (List<Object[]> rows : mem.values()) n += rows.size();
+            return n;
+        }
+
+        long segmentRows() {
+            long n = 0;
+            for (List<SegmentCodec.SegmentMeta> list : segments.values()) {
+                for (SegmentCodec.SegmentMeta m : list) n += m.rowCount;
+            }
+            return n;
+        }
+
+        int segmentCount() {
+            int n = 0;
+            for (List<SegmentCodec.SegmentMeta> list : segments.values()) n += list.size();
+            return n;
+        }
+
+        long segmentBytes() {
+            long n = 0;
+            for (List<SegmentCodec.SegmentMeta> list : segments.values()) {
+                for (SegmentCodec.SegmentMeta m : list) n += m.fileBytes;
+            }
+            return n;
+        }
+    }
+
+    static final class OlapStatsRecorder {
+        long flushes;
+        long queries;
+        long ingestedRows;
+        long scannedSegments;
+        long prunedSegments;
+    }
+
+    private OlapDb(Path dir, boolean memory, boolean sync) {
+        this.dir = dir;
+        this.memory = memory;
+        this.sync = sync;
+        this.catalogFile = memory ? null : dir.resolve("catalog.dat");
+        this.segmentsRoot = memory ? null : dir.resolve("tables");
+        this.walFile = memory ? null : dir.resolve("wal.log");
+        if (!memory) {
+            try {
+                Files.createDirectories(dir);
+            } catch (IOException e) {
+                throw new OlapException("创建库目录失败: " + dir, e);
+            }
+        }
+        loadCatalog();
+        if (!memory) {
+            loadSegments();
+            wal = new Wal(walFile, sync);
+            wal.replay(this::tableSchemaOrNull, this::appendReplayed);
+        }
+    }
+
+    public static OlapDb open(Path dir) {
+        return open(dir, false);
+    }
+
+    public static OlapDb open(Path dir, boolean sync) {
+        if (dir == null) throw new OlapException("目录不能为空");
+        return new OlapDb(dir, false, sync);
+    }
+
+    public static OlapDb inMemory() {
+        return new OlapDb(null, true, false);
+    }
+
+    // ------------------------------------------------------------ DDL / 表管理
+
+    public synchronized void createTable(TableSchema schema) {
+        ensureOpen();
+        if (schema == null) throw new OlapException("表结构不能为空");
+        String key = norm(schema.name());
+        if (tables.containsKey(key)) {
+            throw new OlapException("表已存在: " + schema.name());
+        }
+        Path tableDir = memory ? null : segmentsRoot.resolve("t-" + hex(key));
+        TableData td = new TableData(schema, tableDir);
+        tables.put(key, td);
+        if (!memory) {
+            try {
+                Files.createDirectories(tableDir);
+            } catch (IOException e) {
+                throw new OlapException("创建表目录失败: " + tableDir, e);
+            }
+            saveCatalog();
+        }
+    }
+
+    public synchronized void createTableIfNotExists(TableSchema schema) {
+        ensureOpen();
+        if (schema != null && !tables.containsKey(norm(schema.name()))) {
+            createTable(schema);
+        }
+    }
+
+    public synchronized void dropTable(String table) {
+        ensureOpen();
+        String key = norm(table);
+        TableData td = tables.remove(key);
+        if (td == null) throw new OlapException("表不存在: " + table);
+        if (!memory && td.dir != null) {
+            deleteRecursively(td.dir);
+            saveCatalog();
+        }
+    }
+
+    public synchronized void createTableIfAbsent(String table) {
+        ensureOpen();
+        requireTableData(table);
+    }
+
+    public synchronized List<String> tables() {
+        List<String> out = new ArrayList<>();
+        for (TableData td : tables.values()) out.add(td.schema.name());
+        return Collections.unmodifiableList(out);
+    }
+
+    public synchronized TableSchema tableSchema(String table) {
+        ensureOpen();
+        return requireTableData(table).schema;
+    }
+
+    public synchronized boolean hasTable(String table) {
+        return tables.containsKey(norm(table));
+    }
+
+    public synchronized long count(String table) {
+        ensureOpen();
+        TableData td = requireTableData(table);
+        return td.memoryRows() + td.segmentRows();
+    }
+
+    public synchronized List<Long> partitions(String table) {
+        ensureOpen();
+        TableData td = requireTableData(table);
+        TreeMap<Long, Boolean> all = new TreeMap<>();
+        for (Long k : td.mem.keySet()) all.put(k, true);
+        for (Long k : td.segments.keySet()) all.put(k, true);
+        return Collections.unmodifiableList(new ArrayList<>(all.keySet()));
+    }
+
+    // ------------------------------------------------------------ 写入
+
+    public synchronized int append(String table, Map<String, Object> row) {
+        if (row == null) throw new OlapException("行数据不能为空");
+        return appendBatch(table, List.of(row));
+    }
+
+    public synchronized int appendBatch(String table, List<Map<String, Object>> rows) {
+        ensureOpen();
+        TableData td = requireTableData(table);
+        if (rows == null) throw new OlapException("行列表不能为空");
+        if (rows.isEmpty()) return 0;
+        List<Object[]> converted = new ArrayList<>(rows.size());
+        List<Long> partitions = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            if (row == null) throw new OlapException("行数据不能为空");
+            Map<String, Object> normalized = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> e : row.entrySet()) {
+                if (e.getKey() == null) throw new OlapException("行字段名不能为空");
+                String k = norm(e.getKey());
+                if (normalized.containsKey(k)) {
+                    throw new OlapException("行字段重复: " + e.getKey());
+                }
+                normalized.put(k, e.getValue());
+            }
+            for (String k : normalized.keySet()) {
+                if (td.schema.indexOf(k) < 0) {
+                    throw new OlapException("表 " + td.schema.name() + " 不存在列: " + k);
+                }
+            }
+            List<ColumnDef> columns = td.schema.columns();
+            Object[] values = new Object[columns.size()];
+            for (int c = 0; c < columns.size(); c++) {
+                ColumnDef def = columns.get(c);
+                String key = norm(def.name());
+                Object raw = normalized.get(key);
+                if (raw == null) {
+                    if (!def.nullable()) {
+                        throw new OlapException("列 " + def.name() + " 不允许为 null");
+                    }
+                    values[c] = null;
+                } else {
+                    values[c] = def.type().coerce(raw, def.name());
+                }
+            }
+            long partition = partitionOf(td.schema, values);
+            converted.add(values);
+            partitions.add(partition);
+        }
+        if (!memory) {
+            wal.append(td.schema, converted);
+        }
+        for (int i = 0; i < converted.size(); i++) {
+            td.mem.computeIfAbsent(partitions.get(i), k -> new ArrayList<>()).add(converted.get(i));
+        }
+        stats.ingestedRows += converted.size();
+        return converted.size();
+    }
+
+    private static long partitionOf(TableSchema schema, Object[] values) {
+        if (schema.partitionColumn() == null) return 0L;
+        int idx = schema.indexOf(schema.partitionColumn());
+        Object value = values[idx];
+        if (value == null) {
+            throw new OlapException("分区列 " + schema.partitionColumn() + " 不能为 null");
+        }
+        long ts = ((Number) value).longValue();
+        long millis = schema.partitionMillis();
+        return Math.floorDiv(ts, millis) * millis;
+    }
+
+    // ------------------------------------------------------------ 落盘 / 压缩 / 保留
+
+    public synchronized void flush() {
+        ensureOpen();
+        if (memory) return;
+        boolean wrote = false;
+        for (TableData td : tables.values()) {
+            boolean tableWrote = flushTable(td);
+            wrote |= tableWrote;
+        }
+        if (wrote || wal.bytes() > 0) {
+            wal.truncate();
+            stats.flushes++;
+        }
+    }
+
+    private boolean flushTable(TableData td) {
+        boolean wrote = false;
+        for (Map.Entry<Long, List<Object[]>> e : td.mem.entrySet()) {
+            List<Object[]> rows = e.getValue();
+            if (rows.isEmpty()) continue;
+            Path file = nextSegmentFile(td, e.getKey());
+            SegmentCodec.SegmentMeta meta = SegmentCodec.write(file, e.getKey(), td.schema, rows, sync);
+            td.segments.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(meta);
+            rows.clear();
+            wrote = true;
+        }
+        td.mem.entrySet().removeIf(e -> e.getValue().isEmpty());
+        return wrote;
+    }
+
+    private Path nextSegmentFile(TableData td, long partitionStart) {
+        long seq = segmentSeq.incrementAndGet();
+        String name = "seg-" + partitionStart + "-" + seq + "-" + System.nanoTime() + ".zol";
+        return td.dir.resolve(name);
+    }
+
+    /** 合并每个分区内的多个段为一个段（先 flush 内存数据）。 */
+    public synchronized void compact(String table) {
+        ensureOpen();
+        if (!memory) flush();
+        TableData td = requireTableData(table);
+        if (memory) return;
+        for (Map.Entry<Long, List<SegmentCodec.SegmentMeta>> e : td.segments.entrySet()) {
+            List<SegmentCodec.SegmentMeta> list = e.getValue();
+            if (list.size() <= 1) continue;
+            List<Object[]> allRows = new ArrayList<>();
+            for (SegmentCodec.SegmentMeta meta : list) {
+                Object[][] cols = meta.data(td.schema);
+                for (int r = 0; r < meta.rowCount; r++) {
+                    Object[] row = new Object[cols.length];
+                    for (int c = 0; c < cols.length; c++) row[c] = cols[c][r];
+                    allRows.add(row);
+                }
+            }
+            Path file = nextSegmentFile(td, e.getKey());
+            SegmentCodec.SegmentMeta merged = SegmentCodec.write(file, e.getKey(), td.schema, allRows, sync);
+            List<Path> old = new ArrayList<>();
+            for (SegmentCodec.SegmentMeta meta : list) old.add(meta.file);
+            List<SegmentCodec.SegmentMeta> replacement = new ArrayList<>();
+            replacement.add(merged);
+            e.setValue(replacement);
+            for (Path p : old) {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    /** 删除分区起点早于 cutoff 的整个分区（先 flush，保证不会从 WAL 复活）。 */
+    public synchronized int deletePartitionsBefore(String table, long cutoffMillis) {
+        ensureOpen();
+        if (!memory) flush();
+        TableData td = requireTableData(table);
+        int removed = 0;
+        List<Long> keys = new ArrayList<>();
+        for (Long key : td.mem.keySet()) if (key < cutoffMillis) keys.add(key);
+        for (Long key : td.segments.keySet()) if (key < cutoffMillis && !keys.contains(key)) keys.add(key);
+        for (Long key : keys) {
+            td.mem.remove(key);
+            List<SegmentCodec.SegmentMeta> metas = td.segments.remove(key);
+            if (metas != null) {
+                for (SegmentCodec.SegmentMeta meta : metas) {
+                    try {
+                        Files.deleteIfExists(meta.file);
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+            removed++;
+        }
+        return removed;
+    }
+
+    // ------------------------------------------------------------ 查询
+
+    public synchronized List<Map<String, Object>> query(String sql) {
+        ensureOpen();
+        stats.queries++;
+        return SqlEngine.execute(this, sql, stats);
+    }
+
+    public synchronized OlapStats stats() {
+        long rows = 0;
+        long memoryRows = 0;
+        int segments = 0;
+        long segmentBytes = 0;
+        for (TableData td : tables.values()) {
+            memoryRows += td.memoryRows();
+            rows += td.memoryRows() + td.segmentRows();
+            segments += td.segmentCount();
+            segmentBytes += td.segmentBytes();
+        }
+        return new OlapStats(tables.size(), rows, memoryRows, segments, segmentBytes,
+                wal == null ? 0 : wal.bytes(), stats.flushes, stats.queries, stats.ingestedRows,
+                stats.scannedSegments, stats.prunedSegments);
+    }
+
+    // ------------------------------------------------------------ 内部
+
+    TableData tableData(String table) {
+        return requireTableData(table);
+    }
+
+    boolean isMemory() {
+        return memory;
+    }
+
+    private TableSchema tableSchemaOrNull(String table) {
+        TableData td = table == null ? null : tables.get(norm(table));
+        return td == null ? null : td.schema;
+    }
+
+    private void appendReplayed(TableSchema schema, List<Object[]> rows) {
+        TableData td = tables.get(norm(schema.name()));
+        if (td == null) return;
+        for (Object[] row : rows) {
+            long partition = partitionOf(td.schema, row);
+            td.mem.computeIfAbsent(partition, k -> new ArrayList<>()).add(row);
+        }
+    }
+
+    private TableData requireTableData(String table) {
+        if (table == null) throw new OlapException("表名不能为空");
+        TableData td = tables.get(norm(table));
+        if (td == null) throw new OlapException("表不存在: " + table);
+        return td;
+    }
+
+    private void ensureOpen() {
+        if (closed) throw new OlapException("OlapDb 已关闭");
+    }
+
+    private static String norm(String s) {
+        return s == null ? "" : s.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String hex(String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format("%02x", b & 0xFF));
+        return sb.toString();
+    }
+
+    private void loadCatalog() {
+        if (memory || !Files.exists(catalogFile)) return;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(catalogFile)))) {
+            int magic = in.readInt();
+            int version = in.readInt();
+            if (magic != CATALOG_MAGIC || version != CATALOG_VERSION) {
+                throw new OlapException("catalog 文件不合法: " + catalogFile);
+            }
+            int tableCount = in.readInt();
+            for (int t = 0; t < tableCount; t++) {
+                String name = Binary.readString(in);
+                int colCount = in.readInt();
+                List<ColumnDef> cols = new ArrayList<>(colCount);
+                for (int c = 0; c < colCount; c++) {
+                    String colName = Binary.readString(in);
+                    ColumnType type = ColumnType.values()[in.readByte()];
+                    boolean nullable = in.readBoolean();
+                    cols.add(new ColumnDef(colName, type, nullable));
+                }
+                String partitionCol = Binary.readString(in);
+                long partitionMillis = in.readLong();
+                TableSchema.Builder b = TableSchema.builder(name);
+                for (ColumnDef c : cols) b.column(c);
+                if (partitionCol != null && !partitionCol.isEmpty()) {
+                    b.partitionBy(partitionCol, partitionMillis);
+                }
+                TableSchema schema = b.build();
+                String key = norm(name);
+                tables.put(key, new TableData(schema, segmentsRoot.resolve("t-" + hex(key))));
+            }
+        } catch (IOException e) {
+            throw new OlapException("读 catalog 失败: " + catalogFile, e);
+        }
+    }
+
+    private void saveCatalog() {
+        if (memory) return;
+        try {
+            Files.createDirectories(dir);
+            Path tmp = catalogFile.resolveSibling("catalog.dat.tmp");
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp)))) {
+                out.writeInt(CATALOG_MAGIC);
+                out.writeInt(CATALOG_VERSION);
+                out.writeInt(tables.size());
+                for (TableData td : tables.values()) {
+                    TableSchema schema = td.schema;
+                    Binary.writeString(out, schema.name());
+                    out.writeInt(schema.columns().size());
+                    for (ColumnDef c : schema.columns()) {
+                        Binary.writeString(out, c.name());
+                        out.writeByte(c.type().ordinal());
+                        out.writeBoolean(c.nullable());
+                    }
+                    Binary.writeString(out, schema.partitionColumn());
+                    out.writeLong(schema.partitionMillis());
+                }
+            }
+            if (sync) {
+                try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
+                    ch.force(true);
+                }
+            }
+            try {
+                Files.move(tmp, catalogFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                Files.move(tmp, catalogFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            throw new OlapException("写 catalog 失败: " + catalogFile, e);
+        }
+    }
+
+    private void loadSegments() {
+        for (TableData td : tables.values()) {
+            if (td.dir == null || !Files.isDirectory(td.dir)) continue;
+            try (Stream<Path> stream = Files.list(td.dir)) {
+                List<Path> files = stream
+                        .filter(p -> p.getFileName().toString().startsWith("seg-")
+                                && p.getFileName().toString().endsWith(".zol"))
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                        .toList();
+                for (Path file : files) {
+                    SegmentCodec.SegmentMeta meta = SegmentCodec.readMeta(file, td.schema);
+                    td.segments.computeIfAbsent(meta.partitionStart, k -> new ArrayList<>()).add(meta);
+                }
+            } catch (IOException e) {
+                throw new OlapException("扫描段目录失败: " + td.dir, e);
+            }
+        }
+    }
+
+    private static void deleteRecursively(Path dir) {
+        if (!Files.exists(dir)) return;
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (IOException ignored) {
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        if (closed) return;
+        try {
+            flush();
+        } catch (RuntimeException ignored) {
+        }
+        if (wal != null) wal.close();
+        closed = true;
+    }
+}
