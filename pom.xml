@@ -45,6 +45,9 @@
 
     <modules>
         <module>z-olap-core</module>
+        <module>z-olap-protocol</module>
+        <module>z-olap-server</module>
+        <module>z-olap-client</module>
     </modules>
 
     <properties>

@@ -28,7 +28,7 @@ import java.util.stream.Stream;
  * <p>数据按列写入压缩段文件（字典 / delta / 位图），写入先落 WAL；支持时间分区、段级 min/max 裁剪、
  * SQL 子集分析查询、分区保留清理与按分区合并压缩。
  */
-public final class OlapDb implements AutoCloseable {
+public final class OlapDb implements Olap, AutoCloseable {
     private static final int CATALOG_MAGIC = 0x5A4F4C43; // ZOLC
     private static final int CATALOG_VERSION = 1;
 

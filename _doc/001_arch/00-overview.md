@@ -16,18 +16,31 @@ WAL + 列式压缩段，重启自动恢复。
 ```
 z-olap/
 ├── pom.xml                          # 聚合根（Apache-2.0，-Pcentral 发布 profile）
-└── z-olap-core/                     # 核心模块（全部能力，零运行时依赖）
-    └── src/main/java/com/zifang/z/olap/
-        ├── OlapDb.java              # 入口：表管理 / 写入 / flush / compact / 保留 / query / stats
-        ├── TableSchema.java         # 表结构与分区定义（partitionBy(col, millis)）
-        ├── ColumnDef.java           # 列定义（名称 / 类型 / 是否可空）
-        ├── ColumnType.java          # STRING / LONG / DOUBLE / BOOLEAN / TIMESTAMP 及类型收敛
-        ├── SegmentCodec.java        # 列式段编解码（字典 / delta varint / double 位串 / 位图 + CRC）
-        ├── Wal.java                 # 追加写 WAL 与崩溃恢复、坏尾截断
-        ├── SqlEngine.java           # 词法/语法解析、绑定校验、段裁剪、执行与聚合
-        ├── OlapStats.java           # 运行观测快照 record
-        ├── OlapException.java       # 统一异常
-        └── Binary.java              # varint / varString 等二进制基础编解码
+├── Dockerfile                       # 独立服务端多阶段镜像（暴露 9200）
+├── z-olap-core/                     # 引擎核心（零运行时依赖）
+│   └── src/main/java/com/zifang/z/olap/
+│       ├── Olap.java                  # 统一契约：嵌入式 OlapDb 与远程 OlapClient 共用
+│       ├── OlapDb.java                # 嵌入式入口：进表管理 / 写入 / flush / compact / 保留 / query / stats
+│       ├── TableSchema.java           # 表结构与分区定义（partitionBy(col, millis)）
+│       ├── ColumnDef.java             # 列定义（名称 / 类型 / 是否可空）
+│       ├── ColumnType.java            # STRING / LONG / DOUBLE / BOOLEAN / TIMESTAMP 及类型收敛
+│       ├── SegmentCodec.java          # 列式段编解码（字典 / delta varint / double 位串 / 位图 + CRC）
+│       ├── Wal.java                   # 追加写 WAL 与崩溃恢复、坏尾截断
+│       ├── SqlEngine.java             # 词法/语法解析、绑定校验、段裁剪、执行与聚合
+│       ├── OlapStats.java             # 运行观测快照 record
+│       ├── OlapException.java         # 统一异常
+│       └── Binary.java                # varint / varString 等二进制基础编解码
+├── z-olap-protocol/                 # 服务端/客户端共享的线协议（零运行时依赖）
+│   └── src/main/java/com/zifang/z/olap/protocol/
+│       ├── Json.java                  # 零依赖 JSON 编解码
+│       └── OlapWire.java              # 表结构 / 行 / 查询结果 / 统计 的 JSON 形状
+├── z-olap-server/                   # 独立服务端（可执行 fat jar）
+│   └── src/main/java/com/zifang/z/olap/server/
+│       ├── OlapServerApplication.java # 入口：环境变量装配 + shutdown hook
+│       └── OlapHttpServer.java        # JDK HttpServer 路由：/tables /query /flush /stats 等
+└── z-olap-client/                   # 远程客户端 SDK
+    └── src/main/java/com/zifang/z/olap/client/
+        └── OlapClient.java            # implements Olap，经 HTTP JSON 调服务端
 ```
 
 ## 3. 核心功能
@@ -67,13 +80,15 @@ z-olap/
 
 ## 4. 上下游
 
-- 独立内嵌库，零跨仓依赖；可被日志/监控/ETL 类服务以 jar 方式直接引入。
-- 发布坐标 `io.github.yuku123:z-olap`，准备 Maven Central（`-Pcentral` profile）。
+- 独立内嵌库 + 独立服务端 + 远程客户端，零跨仓依赖；可被日志/监控/ETL 类服务以 jar 方式直接引入，也可作为独立进程部署（`z-olap-server`）。
+- 三种接入形态共用 `Olap` 契约：嵌入式 `OlapDb`、独立服务端 `z-olap-server`（HTTP JSON，默认 9200）、远程客户端 `OlapClient`。
+- 发布坐标 `io.github.yuku123:z-olap`（core / protocol / server / client），准备 Maven Central（`-Pcentral` profile）。
 
 ## 5. 边界
 
 - 单进程单写线程（方法级 `synchronized`）；不提供分布式、副本、JOIN、子查询、二级索引、单行更新/删除与事务隔离。
 - 段数据按段整体解码加载，无页级缓存。
+- 服务端 HTTP 面默认回环（`127.0.0.1`）且无鉴权，按内网/同机调用定位；对外暴露需前置网关与鉴权。
 
 ## 6. 文档目录
 

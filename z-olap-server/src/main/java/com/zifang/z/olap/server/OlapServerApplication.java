@@ -1,0 +1,118 @@
+package com.zifang.z.olap.server;
+
+import com.sun.net.httpserver.HttpServer;
+import com.zifang.z.olap.Olap;
+import com.zifang.z.olap.OlapDb;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.Properties;
+
+/**
+ * z-olap 独立服务端入口。
+ *
+ * <p>环境变量：
+ * <ul>
+ *   <li>{@code ZOLAP_HOST}（默认 {@code 127.0.0.1}，显式声明 {@code 0.0.0.0} 才对外暴露）</li>
+ *   <li>{@code ZOLAP_PORT}（默认 {@code 9200}，{@code 0} = 内核随机）</li>
+ *   <li>{@code ZOLAP_DATA_DIR}（默认 {@code /data/z-olap}）</li>
+ *   <li>{@code ZOLAP_SYNC}（{@code true} 时 WAL 与段写入 fsync）</li>
+ * </ul>
+ */
+public final class OlapServerApplication {
+
+    public static final int DEFAULT_PORT = 9200;
+    public static final String DEFAULT_HOST = "127.0.0.1";
+    public static final String DEFAULT_DATA_DIR = "/data/z-olap";
+
+    private OlapServerApplication() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        boot(System.getenv());
+    }
+
+    public static Boot boot(Map<String, String> env) throws Exception {
+        int port = parsePort(env.get("ZOLAP_PORT"));
+        String host = normalizeHost(env.get("ZOLAP_HOST"));
+        String dataDir = valueOr(env.get("ZOLAP_DATA_DIR"), DEFAULT_DATA_DIR).trim();
+        if (dataDir.isEmpty()) dataDir = DEFAULT_DATA_DIR;
+        boolean sync = Boolean.parseBoolean(valueOr(env.get("ZOLAP_SYNC"), "false").trim());
+        String version = readVersion();
+
+        Olap db = OlapDb.open(Path.of(dataDir), sync);
+        OlapHttpServer http = new OlapHttpServer(db, dataDir, version, System.currentTimeMillis());
+        HttpServer server = http.start(host, port);
+        int bound = http.port();
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stop(2);
+            try {
+                db.close();
+            } catch (RuntimeException ignored) {
+            }
+        }, "z-olap-shutdown"));
+
+        System.out.println("z-olap server started on " + host + ":" + bound + " dataDir=" + dataDir);
+        return new Boot(server, db, bound, dataDir);
+    }
+
+    /** 一次装配的产物。 */
+    public static final class Boot implements AutoCloseable {
+        public final HttpServer server;
+        public final Olap db;
+        public final int port;
+        public final String dataDir;
+
+        Boot(HttpServer server, Olap db, int port, String dataDir) {
+            this.server = server;
+            this.db = db;
+            this.port = port;
+            this.dataDir = dataDir;
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+            db.close();
+        }
+    }
+
+    static int parsePort(String raw) {
+        String v = valueOr(raw, String.valueOf(DEFAULT_PORT)).trim();
+        int port;
+        try {
+            port = Integer.parseInt(v);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("ZOLAP_PORT 不是整数: \"" + raw + "\"");
+        }
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("ZOLAP_PORT 越界(0-65535): " + port);
+        }
+        return port;
+    }
+
+    static String normalizeHost(String host) {
+        if (host == null) return DEFAULT_HOST;
+        String h = host.trim();
+        return h.isEmpty() ? DEFAULT_HOST : h;
+    }
+
+    private static String readVersion() {
+        try (java.io.InputStream in =
+                     OlapServerApplication.class.getResourceAsStream("/build-info.properties")) {
+            if (in == null) return "1.0.0";
+            Properties p = new Properties();
+            p.load(in);
+            String v = p.getProperty("version", "").trim();
+            return v.isEmpty() ? "1.0.0" : v;
+        } catch (IOException e) {
+            return "1.0.0";
+        }
+    }
+
+    private static String valueOr(String v, String fallback) {
+        return v == null ? fallback : v;
+    }
+}

@@ -1,9 +1,11 @@
 # z-olap
 
-自研 Java 17 嵌入式列式分析与日志数仓，零运行时第三方依赖，面向进程内日志、事件、指标明细等可分析数据。
+自研 Java 17 列式分析与日志数仓：**既是进程内嵌入式库，也是可独立部署的数据库服务端**，配套远程客户端 SDK。零运行时第三方依赖，面向日志、事件、指标明细等可分析数据。
 
-> 定位：单进程内嵌的列式存储 + SQL 分析子集，数据先写 WAL 再进内存，`flush()` 落盘为列式段文件；
-> 支持时间分区、段级 min/max 裁剪、保留清理与按分区合并压缩。不提供分布式集群、事务隔离与二级索引（详见[边界](#边界)）。
+> 定位：一套列式存储引擎 + SQL 分析子集，数据先写 WAL 再进内存，`flush()` 落盘为列式段文件；
+> 支持时间分区、段级 min/max 裁剪、保留清理与按分区合并压缩。
+> 三种接入形态共用同一个 `Olap` 契约：嵌入式 `OlapDb`、独立服务端 `z-olap-server`（HTTP JSON）、远程客户端 `OlapClient`。
+> 不提供分布式集群、事务隔离与二级索引（详见[边界](#边界)）。
 
 ## 特性
 
@@ -106,17 +108,75 @@ FROM 表
 - 崩溃恢复：启动读 `catalog.dat` → 扫描段元数据 → 重放 `wal.log`；尾部半截或 CRC 不匹配的帧被截断，之前的完整帧保留。
 - 保留清理：`deletePartitionsBefore` 先 `flush()` 再删除整分区段文件，确保不会从 WAL 复活。
 
+## 独立服务端与远程客户端
+
+### 启动服务端
+
+`z-olap-server` 打成可执行 fat jar，进程监听 HTTP JSON 接口：
+
+```bash
+# 默认 127.0.0.1:9200，数据目录 /data/z-olap
+java -jar z-olap-server/target/z-olap-server-1.0.0.jar
+
+# 环境变量旋钮
+ZOLAP_HOST=0.0.0.0 ZOLAP_PORT=9200 ZOLAP_DATA_DIR=/data/z-olap ZOLAP_SYNC=true \
+  java -jar z-olap-server/target/z-olap-server-1.0.0.jar
+```
+
+- `ZOLAP_HOST` 默认回环 `127.0.0.1`（显式设 `0.0.0.0` 才对外暴露）；`ZOLAP_PORT` 默认 `9200`（`0` = 内核随机）；`ZOLAP_DATA_DIR` 默认 `/data/z-olap`；`ZOLAP_SYNC=true` 开启 WAL/段 fsync。
+- 端到端验证：`curl http://127.0.0.1:9200/health`；建表/写入/查询后重开进程数据仍在。
+
+### HTTP 路由（`z-olap-server`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/health` | 存活探针（status/version） |
+| `GET` | `/__instance` | 实例自省（port/uptime/data_dir/stats/内存） |
+| `GET` | `/tables` | 表名列表 |
+| `POST` | `/tables` | 建表（body = 表结构 JSON） |
+| `GET` | `/tables/{name}` | 表结构 / 行数 / 分区 |
+| `DELETE` | `/tables/{name}` | 删表 |
+| `POST` | `/tables/{name}/rows` | 写入（`{"rows":[...]}` 或单行对象） |
+| `POST` | `/tables/{name}/compact` | 合并分区内多段 |
+| `POST` | `/tables/{name}/retention` | 删除分区（`{"cutoff_millis": n}`） |
+| `POST` | `/flush` | 全库落盘 |
+| `POST` | `/query` | SQL 查询（`{"sql":"..."}`，返回 `columns/row_count/rows`） |
+| `GET` | `/stats` | 运行统计 |
+
+### Java 客户端
+
+```java
+import com.zifang.z.olap.client.OlapClient;
+import com.zifang.z.olap.Olap;
+
+try (Olap olap = new OlapClient("http://127.0.0.1:9200")) {
+    olap.createTableIfNotExists(TableSchema.builder("logs")
+            .column("ts", ColumnType.TIMESTAMP, false)
+            .column("level", ColumnType.STRING)
+            .partitionBy("ts", 3_600_000L)
+            .build());
+    olap.append("logs", Map.of("ts", 1_700_000_000_000L, "level", "INFO"));
+    System.out.println(olap.query("SELECT level, COUNT(*) AS cnt FROM logs GROUP BY level"));
+}
+```
+
+`OlapClient` 实现 `Olap` 契约，与嵌入式 `OlapDb` 方法面一致：同一套业务代码可在本地嵌入式与远程服务端之间切换。
+
 ## 模块
 
 | 模块 | 说明 |
 | --- | --- |
-| `z-olap-core` | 全部能力：`OlapDb`、`TableSchema`、`SegmentCodec`、`Wal`、`SqlEngine`、`OlapStats` |
+| `z-olap-core` | 引擎全部能力 + `Olap` 统一契约：`OlapDb`、`TableSchema`、`SegmentCodec`、`Wal`、`SqlEngine`、`OlapStats` |
+| `z-olap-protocol` | 零依赖 JSON 编解码 `Json` 与线协议 `OlapWire`（表结构/行/查询结果/统计） |
+| `z-olap-server` | 独立 HTTP JSON 服务端 + 可执行 fat jar（`OlapServerApplication`） |
+| `z-olap-client` | 远程客户端 SDK（`OlapClient implements Olap`） |
 
 ## 边界
 
 - 不提供：分布式/多副本、JOIN、子查询、二级索引、点更新/删除单行、事务隔离级别、并行查询。
 - 查询只扫内存行与列式段，聚合在单线程完成；段级裁剪仅基于分区与列 `min/max/nullCount`。
-- Maven Central 坐标：`io.github.yuku123:z-olap:1.0.0`（子模块 `z-olap-core`）；当前尚未发布到中央仓库（组织月度文件配额用尽，2027-01-01 重置后需重跑 `mvn -Pcentral clean deploy`）。
+- 服务端 HTTP 面默认回环且无鉴权，按「内网/同机调用」定位；对外暴露需自行前置网关与鉴权。
+- Maven Central 坐标：`io.github.yuku123:z-olap:1.0.0`（子模块 `z-olap-core` / `z-olap-protocol` / `z-olap-server` / `z-olap-client`）；当前尚未发布到中央仓库（组织月度文件配额用尽，2027-01-01 重置后需重跑 `mvn -Pcentral clean deploy`）。
 
 ## 构建与测试
 
