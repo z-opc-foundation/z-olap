@@ -115,7 +115,8 @@ public final class OlapHttpServer {
         String method = ex.getRequestMethod().toUpperCase(Locale.ROOT);
         RESPONSE_STATUS.remove();
         try {
-            String path = ex.getRequestURI().getPath();
+            String path = ex.getRequestURI().getRawPath();
+            if (path == null || path.isEmpty()) path = "/";
             if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
             if (!path.equals("/health") && !authorized(ex)) {
                 ex.getResponseHeaders().set("WWW-Authenticate", "Bearer");
@@ -334,8 +335,14 @@ public final class OlapHttpServer {
         if (!expected.equalsIgnoreCase(method)) throw new MethodNotAllowed(method);
     }
 
+    /** 单次百分号解码（保留 '+' 字面量，避免把表名里的 '+' 当成空格）。 */
     private static String decode(String s) {
-        return URLDecoder.decode(s, StandardCharsets.UTF_8);
+        if (s == null || s.isEmpty()) return "";
+        try {
+            return URLDecoder.decode(s.replace("+", "%2B"), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("路径编码非法: " + s);
+        }
     }
 
     private static Map<String, Object> mapOf(String key, Object value) {

@@ -130,6 +130,16 @@ class OlapHttpServerTest {
     }
 
     @Test
+    void table_names_with_special_characters_are_single_decoded() throws Exception {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("name", "a+b%20c");
+        schema.put("columns", List.of(Map.of("name", "k", "type", "STRING", "nullable", false)));
+        call("POST", "/tables", schema);
+        Map<String, Object> got = call("GET", "/tables/a%2Bb%2520c", null);
+        assertEquals("a+b%20c", ((Map<?, ?>) got.get("schema")).get("name"));
+    }
+
+    @Test
     void create_table_write_query_and_stats() throws Exception {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("name", "kv");

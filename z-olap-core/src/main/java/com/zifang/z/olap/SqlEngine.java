@@ -404,7 +404,8 @@ final class SqlEngine {
     }
 
     private interface RowConsumer {
-        void accept(Object[] row, int rowIndex, Object[][] columns);
+        /** 返回 false 表示可以提前终止扫描。 */
+        boolean accept(Object[] row, int rowIndex, Object[][] columns);
     }
 
     private static void scan(BoundQuery q, OlapDb.TableData td, OlapDb.OlapStatsRecorder recorder,
@@ -414,7 +415,7 @@ final class SqlEngine {
         for (List<Object[]> rows : td.mem.values()) {
             for (Object[] row : rows) {
                 if (q.where() == null || test(q.where(), row)) {
-                    consumer.accept(row, -1, null);
+                    if (!consumer.accept(row, -1, null)) return;
                 }
             }
         }
@@ -429,7 +430,7 @@ final class SqlEngine {
                 Object[][] columns = meta.data(schema);
                 for (int r = 0; r < meta.rowCount; r++) {
                     if (q.where() == null || test(q.where(), columns, r)) {
-                        consumer.accept(null, r, columns);
+                        if (!consumer.accept(null, r, columns)) return;
                     }
                 }
             }
@@ -440,6 +441,9 @@ final class SqlEngine {
                                                         OlapDb.OlapStatsRecorder recorder) {
         List<Map<String, Object>> out = new ArrayList<>();
         TableSchema schema = q.schema();
+        // 无排序/去重且带 LIMIT 时可提前终止扫描，避免先物化全表
+        long cap = q.orderBy().isEmpty() && !q.distinct() && q.limit() >= 0
+                ? q.offset() + q.limit() : -1;
         scan(q, td, recorder, (row, rowIndex, columns) -> {
             Map<String, Object> map = new LinkedHashMap<>();
             for (BoundSelect s : q.select()) {
@@ -447,6 +451,7 @@ final class SqlEngine {
                 map.put(s.label(), v);
             }
             out.add(map);
+            return cap < 0 || out.size() < cap;
         });
         return out;
     }
@@ -506,6 +511,7 @@ final class SqlEngine {
                 Object v = a.star() ? null : columnValue(a.col(), row, rowIndex, columns);
                 states[i].add(v);
             }
+            return true;
         });
         List<Map<String, Object>> out = new ArrayList<>();
         if (groups.isEmpty() && q.groupBy().isEmpty()) {
@@ -700,7 +706,15 @@ final class SqlEngine {
         return SegmentCodec.compare(a, b);
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.regex.Pattern> LIKE_PATTERNS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private static boolean likeMatch(String text, String pattern) {
+        java.util.regex.Pattern compiled = LIKE_PATTERNS.computeIfAbsent(pattern, SqlEngine::compileLike);
+        return compiled.matcher(text).matches();
+    }
+
+    private static java.util.regex.Pattern compileLike(String pattern) {
         StringBuilder regex = new StringBuilder("^");
         StringBuilder literal = new StringBuilder();
         for (int i = 0; i < pattern.length(); i++) {
@@ -719,8 +733,7 @@ final class SqlEngine {
         }
         if (literal.length() > 0) regex.append(java.util.regex.Pattern.quote(literal.toString()));
         regex.append('$');
-        return java.util.regex.Pattern.compile(regex.toString(), java.util.regex.Pattern.DOTALL)
-                .matcher(text).matches();
+        return java.util.regex.Pattern.compile(regex.toString(), java.util.regex.Pattern.DOTALL);
     }
 
     // ------------------------------------------------------------ 段级裁剪
