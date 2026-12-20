@@ -72,7 +72,7 @@ public final class OlapServerApplication {
         int bound = http.port();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            server.stop(2);
+            http.stop(server, 2);
             try {
                 db.close();
             } catch (RuntimeException ignored) {
@@ -80,18 +80,20 @@ public final class OlapServerApplication {
         }, "z-olap-shutdown"));
 
         System.out.println("z-olap server started on " + host + ":" + bound + " dataDir=" + dataDir);
-        return new Boot(server, db, bound, dataDir);
+        return new Boot(server, http, db, bound, dataDir);
     }
 
     /** 一次装配的产物。 */
     public static final class Boot implements AutoCloseable {
         public final HttpServer server;
+        public final OlapHttpServer http;
         public final Olap db;
         public final int port;
         public final String dataDir;
 
-        Boot(HttpServer server, Olap db, int port, String dataDir) {
+        Boot(HttpServer server, OlapHttpServer http, Olap db, int port, String dataDir) {
             this.server = server;
+            this.http = http;
             this.db = db;
             this.port = port;
             this.dataDir = dataDir;
@@ -99,7 +101,7 @@ public final class OlapServerApplication {
 
         @Override
         public void close() {
-            server.stop(0);
+            http.stop(server, 0);
             db.close();
         }
     }

@@ -22,7 +22,8 @@
 - **段级裁剪**：扫描前用 WHERE 条件与段/列的 `min / max / nullCount` 做保守判定，命中不了直接跳过并计入 `prunedSegments`。
 - **落盘 / 压缩 / 保留**：`flush()` 将各表内存行写成分区列式段并截断 WAL；`compact(table)` 合并分区内多段为一个段；`deletePartitionsBefore(table, cutoff)` 删除分区起点早于 cutoff 的整个分区（先 flush，避免重开复活）。
 - **自带观测**：`OlapStats` 暴露表数、总行数、内存行数、段数、段字节、WAL 字节、flush 次数、查询次数、累计写入行数、扫描段数与裁剪段数。
-- **并发模型**：公平读写锁，多个查询共享读锁可并行执行（同一段数据懒加载加锁只解码一次），写入 / flush / compact / 保留清理 / DDL 独占写锁；单条查询内部单线程执行。
+- **并发模型**：公平读写锁，多个查询共享读锁可并行执行；写入 / flush / compact / 保留清理 / DDL 独占写锁；单条查询内部单线程执行。
+- **投影下推**：段扫描只解码 SELECT / WHERE / GROUP BY 涉及的列（逐列 CRC 校验后解码），查询不把整段数据常驻堆内存。
 - **内存库**：`OlapDb.inMemory()`，无 WAL/磁盘写入，`flush()` 为 no-op。
 
 ## 快速开始

@@ -533,6 +533,48 @@ class OlapDbTest {
         }
     }
 
+    @Test
+    void projection_pushdown_reads_only_needed_columns(@TempDir Path dir) {
+        try (OlapDb db = OlapDb.open(dir)) {
+            db.createTable(TableSchema.builder("wide")
+                    .column("c0", ColumnType.LONG, false)
+                    .column("c1", ColumnType.STRING)
+                    .column("c2", ColumnType.DOUBLE)
+                    .column("c3", ColumnType.BOOLEAN)
+                    .column("c4", ColumnType.STRING)
+                    .column("c5", ColumnType.LONG)
+                    .build());
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (long i = 0; i < 500; i++) {
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("c0", i);
+                r.put("c1", "s" + i);
+                r.put("c2", i * 1.5);
+                r.put("c3", i % 2 == 0);
+                r.put("c4", i % 3 == 0 ? "hit" : "miss");
+                r.put("c5", i * 10);
+                rows.add(r);
+            }
+            db.appendBatch("wide", rows);
+            db.flush();
+
+            List<Map<String, Object>> out = db.query(
+                    "SELECT c0, c4 FROM wide WHERE c4 = 'hit' ORDER BY c0 LIMIT 3");
+            assertEquals(3, out.size());
+            assertEquals(0L, ((Number) out.get(0).get("c0")).longValue());
+            assertEquals("hit", out.get(0).get("c4"));
+            assertEquals(3L, ((Number) out.get(1).get("c0")).longValue());
+            assertEquals(6L, ((Number) out.get(2).get("c0")).longValue());
+
+            List<Map<String, Object>> agg = db.query(
+                    "SELECT COUNT(*) AS n, SUM(c5) AS total, MIN(c2) AS lo FROM wide WHERE c3 = TRUE");
+            assertEquals(1, agg.size());
+            assertEquals(250L, ((Number) agg.get(0).get("n")).longValue());
+            assertEquals(622_500L, ((Number) agg.get(0).get("total")).longValue());
+            assertEquals(0.0, (Double) agg.get(0).get("lo"));
+        }
+    }
+
     private static String hex(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         StringBuilder sb = new StringBuilder();

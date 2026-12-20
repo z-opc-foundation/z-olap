@@ -71,6 +71,8 @@ z-olap/
 - 表达式：列、`BUCKET(col, millis)`、聚合 `COUNT(*) / COUNT(col) / COUNT(DISTINCT col) / SUM / AVG / MIN / MAX`、别名、`ORDER BY` 别名/序号。
 - 条件：比较运算、`AND/OR/NOT`、`IS [NOT] NULL`、`[NOT] IN`、`[NOT] BETWEEN`、`[NOT] LIKE`。
 - 裁剪：扫描列式段前基于 `WHERE` 与段/列统计（`min/max/nullCount`）做保守判定，跳过不命中的段并累计 `prunedSegments`。
+- 投影下推：段扫描只解码 `SELECT` / `WHERE` / `GROUP BY` 涉及的列，其余列 payload 跳过不读、不常驻堆内存。
+- 运行保护：`setMaxQueryResultRows`（结果行数上限）、`setMaxQueryMillis`（扫描中按截止时间中止超时查询）、`startAutoFlush`（后台定时落盘）。
 - 聚合空输入返回单行（`COUNT=0`，其余 `null`）；排序 `null` 恒排最后。
 
 ### 3.5 落盘 / 压缩 / 保留
@@ -88,8 +90,9 @@ z-olap/
 
 ## 5. 边界
 
-- 单进程单写线程（方法级 `synchronized`）；不提供分布式、副本、JOIN、子查询、二级索引、单行更新/删除与事务隔离。
-- 段数据按段整体解码加载，无页级缓存。
+- 并发模型：方法级公平读写锁——查询共享读锁可并行，写入 / flush / compact / 保留清理 / DDL 独占写锁；单条查询内部单线程执行。
+- 段数据按查询按需解码（投影下推），无页级缓存、不常驻堆内存。
+- 不提供分布式、副本、JOIN、子查询、二级索引、单行更新/删除与事务隔离。
 - 服务端 HTTP 面默认回环（`127.0.0.1`）且无鉴权，按内网/同机调用定位；对外暴露需前置网关与鉴权。
 
 ## 6. 文档目录

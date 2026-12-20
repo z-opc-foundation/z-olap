@@ -59,6 +59,7 @@ public final class OlapHttpServer {
     private final long maxBodyBytes;
     private final int httpThreads;
     private final HttpMetrics httpMetrics = new HttpMetrics();
+    private volatile ExecutorService executor;
     private volatile int boundPort = -1;
 
     public OlapHttpServer(Olap db, String dataDir, String version, long startedAtMillis) {
@@ -97,16 +98,25 @@ public final class OlapHttpServer {
 
     public HttpServer start(String host, int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 0);
-        ExecutorService executor = Executors.newFixedThreadPool(httpThreads, r -> {
+        ExecutorService pool = Executors.newFixedThreadPool(httpThreads, r -> {
             Thread t = new Thread(r, "z-olap-http");
             t.setDaemon(true);
             return t;
         });
-        server.setExecutor(executor);
+        this.executor = pool;
+        server.setExecutor(pool);
         server.createContext("/", this::handle);
         server.start();
         this.boundPort = server.getAddress().getPort();
         return server;
+    }
+
+    /** 停止服务并释放 HTTP 工作线程池。 */
+    public void stop(HttpServer server, int delaySeconds) {
+        server.stop(delaySeconds);
+        ExecutorService pool = executor;
+        executor = null;
+        if (pool != null) pool.shutdownNow();
     }
 
     private void handle(HttpExchange ex) throws IOException {

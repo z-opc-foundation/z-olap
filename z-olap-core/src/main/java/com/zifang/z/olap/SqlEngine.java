@@ -412,6 +412,8 @@ final class SqlEngine {
                              RowConsumer consumer) {
         TableSchema schema = q.schema();
         checkDeadline(recorder);
+        // 投影下推：段内只解码 SELECT / WHERE / GROUP BY 涉及的列
+        boolean[] needed = neededColumns(q);
         // 内存行：按分区顺序
         int checked = 0;
         for (List<Object[]> rows : td.mem.values()) {
@@ -431,7 +433,7 @@ final class SqlEngine {
                     continue;
                 }
                 recorder.recordScannedSegment();
-                Object[][] columns = meta.data(schema);
+                Object[][] columns = meta.data(schema, needed);
                 for (int r = 0; r < meta.rowCount; r++) {
                     if ((++checked & 1023) == 0) checkDeadline(recorder);
                     if (q.where() == null || test(q.where(), columns, r)) {
@@ -440,6 +442,33 @@ final class SqlEngine {
                 }
             }
         }
+    }
+
+    /** 计算本次查询真正需要解码的列（SELECT + WHERE + GROUP BY）。 */
+    private static boolean[] neededColumns(BoundQuery q) {
+        TableSchema schema = q.schema();
+        boolean[] needed = new boolean[schema.columns().size()];
+        for (BoundSelect s : q.select()) {
+            if (s.kind() == BoundSelect.Kind.COLUMN || s.kind() == BoundSelect.Kind.BUCKET) {
+                needed[s.col()] = true;
+            } else if (s.kind() == BoundSelect.Kind.AGG && !s.star()) {
+                needed[s.col()] = true;
+            }
+        }
+        Cond where = q.where();
+        if (where != null) {
+            for (int c : where.columns()) needed[c] = true;
+        }
+        for (Expr g : q.groupBy()) {
+            if (g instanceof ColumnExpr c) {
+                int idx = schema.indexOf(c.name());
+                if (idx >= 0) needed[idx] = true;
+            } else if (g instanceof BucketExpr b) {
+                int idx = schema.indexOf(b.column());
+                if (idx >= 0) needed[idx] = true;
+            }
+        }
+        return needed;
     }
 
     private static void checkDeadline(OlapDb.OlapStatsRecorder recorder) {

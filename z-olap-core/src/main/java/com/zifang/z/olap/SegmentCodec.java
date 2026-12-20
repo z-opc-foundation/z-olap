@@ -77,7 +77,6 @@ final class SegmentCodec {
         final long fileBytes;
         final long walSeq;
         final List<String> supersedes;
-        private volatile Object[][] data;
 
         SegmentMeta(Path file, long partitionStart, int rowCount, List<ColumnMeta> columns, long fileBytes,
                     long walSeq, List<String> supersedes) {
@@ -91,17 +90,12 @@ final class SegmentCodec {
         }
 
         Object[][] data(TableSchema schema) {
-            Object[][] d = data;
-            if (d == null) {
-                synchronized (this) {
-                    d = data;
-                    if (d == null) {
-                        d = loadData(this, schema);
-                        data = d;
-                    }
-                }
-            }
-            return d;
+            return data(schema, null);
+        }
+
+        /** 按需解码：needed[c]=false 的列不解码（对应位置为 null），needed 为 null 时解码全部列。 */
+        Object[][] data(TableSchema schema, boolean[] needed) {
+            return loadData(this, schema, needed);
         }
 
     }
@@ -242,7 +236,7 @@ final class SegmentCodec {
         }
     }
 
-    private static Object[][] loadData(SegmentMeta meta, TableSchema schema) {
+    private static Object[][] loadData(SegmentMeta meta, TableSchema schema, boolean[] needed) {
         int columnCount = schema.columns().size();
         Object[][] out = new Object[columnCount][meta.rowCount];
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(meta.file)))) {
@@ -273,6 +267,10 @@ final class SegmentCodec {
             }
             for (int c = 0; c < columnCount; c++) {
                 ColumnMeta cm = meta.columns.get(c);
+                if (needed != null && !needed[c]) {
+                    in.skipNBytes(cm.payloadLen);
+                    continue;
+                }
                 byte[] payload = new byte[cm.payloadLen];
                 in.readFully(payload);
                 CRC32 crc = new CRC32();
