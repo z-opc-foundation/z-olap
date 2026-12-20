@@ -195,13 +195,14 @@ class OlapDbTest {
 
     @Test
     void wal_replays_unflushed_rows_and_truncates_corrupt_tail(@TempDir Path dir) throws Exception {
-        // 故意不 close，模拟进程崩溃时只有 WAL 落盘、内存未 flush
+        // 模拟进程崩溃时只有 WAL 落盘、内存未 flush（不 flush、释放锁后重开）
         OlapDb crashed = OlapDb.open(dir);
         crashed.createTable(kvSchema());
         crashed.appendBatch("kv", List.of(row("a", 1L), row("b", 2L)));
         Path wal = dir.resolve("wal.log");
         assertTrue(Files.exists(wal));
         Files.write(wal, "garbage-tail".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+        crashed.simulateCrash();
 
         try (OlapDb recovered = OlapDb.open(dir)) {
             assertEquals(2, recovered.count("kv"));
@@ -321,6 +322,19 @@ class OlapDbTest {
             assertThrows(OlapException.class, () -> db.deletePartitionsBefore("nope", 0));
             db.createTable(kvSchema());
             assertThrows(OlapException.class, () -> db.append("kv", Map.of("k", "a", "v", "bad")));
+        }
+    }
+
+    @Test
+    void second_open_of_same_dir_is_rejected_and_close_releases_lock(@TempDir Path dir) {
+        try (OlapDb first = OlapDb.open(dir)) {
+            first.createTable(kvSchema());
+            first.append("kv", row("a", 1L));
+            OlapException busy = assertThrows(OlapException.class, () -> OlapDb.open(dir));
+            assertTrue(busy.getMessage().contains("占用"), busy.getMessage());
+        }
+        try (OlapDb reopened = OlapDb.open(dir)) {
+            assertEquals(1, reopened.count("kv"));
         }
     }
 }

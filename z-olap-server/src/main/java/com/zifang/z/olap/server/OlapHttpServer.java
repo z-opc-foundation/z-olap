@@ -41,6 +41,7 @@ import java.util.concurrent.Executors;
  *   <li>{@code POST /flush}                     —— 全库落盘</li>
  *   <li>{@code POST /query}                     —— SQL 查询（body = {"sql": "..."}）</li>
  *   <li>{@code GET  /stats}                     —— 运行统计</li>
+ *   <li>{@code GET  /metrics}                   —— Prometheus 文本格式指标</li>
  * </ul>
  */
 public final class OlapHttpServer {
@@ -122,6 +123,11 @@ public final class OlapHttpServer {
         if (path.equals("/stats")) {
             requireMethod(method, "GET");
             json(ex, 200, OlapWire.statsToMap(db.stats()));
+            return;
+        }
+        if (path.equals("/metrics")) {
+            requireMethod(method, "GET");
+            text(ex, 200, "text/plain; version=0.0.4; charset=utf-8", PrometheusMetrics.render(db.stats()));
             return;
         }
         if (path.equals("/flush")) {
@@ -269,6 +275,15 @@ public final class OlapHttpServer {
     private static void json(HttpExchange ex, int status, Object body) throws IOException {
         byte[] bytes = Json.encode(body).getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private static void text(HttpExchange ex, int status, String contentType, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", contentType);
         ex.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = ex.getResponseBody()) {
             os.write(bytes);

@@ -53,6 +53,19 @@ class OlapHttpServerTest {
     }
 
     @Test
+    void metrics_endpoint_exposes_prometheus_text() throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(base + "/metrics").openConnection();
+        assertEquals(200, c.getResponseCode());
+        assertTrue(c.getContentType().startsWith("text/plain"));
+        String text = new String(c.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        c.disconnect();
+        assertTrue(text.contains("# TYPE z_olap_tables gauge"), text);
+        assertTrue(text.contains("# TYPE z_olap_queries_total counter"), text);
+        assertTrue(text.contains("z_olap_queries_total 0"), text);
+        assertEquals(405, status("PUT", "/metrics", null));
+    }
+
+    @Test
     void create_table_write_query_and_stats() throws Exception {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("name", "kv");

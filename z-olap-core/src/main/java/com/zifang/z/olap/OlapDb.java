@@ -6,6 +6,8 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,6 +40,9 @@ public final class OlapDb implements Olap, AutoCloseable {
     private final Path catalogFile;
     private final Path segmentsRoot;
     private final Path walFile;
+    private final Path lockFile;
+    private FileChannel lockChannel;
+    private FileLock dirLock;
     private final Map<String, TableData> tables = new LinkedHashMap<>();
     private final AtomicLong segmentSeq = new AtomicLong();
     private final OlapStatsRecorder stats = new OlapStatsRecorder();
@@ -99,19 +104,64 @@ public final class OlapDb implements Olap, AutoCloseable {
         this.catalogFile = memory ? null : dir.resolve("catalog.dat");
         this.segmentsRoot = memory ? null : dir.resolve("tables");
         this.walFile = memory ? null : dir.resolve("wal.log");
+        this.lockFile = memory ? null : dir.resolve("LOCK");
         if (!memory) {
             try {
                 Files.createDirectories(dir);
             } catch (IOException e) {
                 throw new OlapException("创建库目录失败: " + dir, e);
             }
+            acquireDirLock();
         }
-        loadCatalog();
-        if (!memory) {
-            loadSegments();
-            wal = new Wal(walFile, sync);
-            wal.replay(this::tableSchemaOrNull, this::appendReplayed);
+        try {
+            loadCatalog();
+            if (!memory) {
+                loadSegments();
+                wal = new Wal(walFile, sync);
+                wal.replay(this::tableSchemaOrNull, this::appendReplayed);
+            }
+        } catch (RuntimeException e) {
+            releaseDirLock();
+            throw e;
         }
+    }
+
+    private void acquireDirLock() {
+        try {
+            lockChannel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            dirLock = lockChannel.tryLock();
+        } catch (OverlappingFileLockException e) {
+            closeLockChannel();
+            throw new OlapException("数据目录已被占用: " + dir, e);
+        } catch (IOException e) {
+            closeLockChannel();
+            throw new OlapException("锁定库目录失败: " + dir, e);
+        }
+        if (dirLock == null) {
+            closeLockChannel();
+            throw new OlapException("数据目录已被其他进程占用: " + dir);
+        }
+    }
+
+    private void closeLockChannel() {
+        if (lockChannel != null) {
+            try {
+                lockChannel.close();
+            } catch (IOException ignored) {
+            }
+            lockChannel = null;
+        }
+    }
+
+    private void releaseDirLock() {
+        if (dirLock != null) {
+            try {
+                dirLock.release();
+            } catch (IOException ignored) {
+            }
+            dirLock = null;
+        }
+        closeLockChannel();
     }
 
     public static OlapDb open(Path dir) {
@@ -551,6 +601,15 @@ public final class OlapDb implements Olap, AutoCloseable {
         } catch (RuntimeException ignored) {
         }
         if (wal != null) wal.close();
+        releaseDirLock();
+        closed = true;
+    }
+
+    /** 测试用：模拟进程崩溃——不 flush，只关闭 WAL 句柄并释放目录锁。 */
+    synchronized void simulateCrash() {
+        if (closed) return;
+        if (wal != null) wal.close();
+        releaseDirLock();
         closed = true;
     }
 }

@@ -97,6 +97,7 @@ FROM 表
 
 ```
 <dataDir>/
+├── LOCK                             # 独占锁（NIO FileLock），防止同目录多实例双写
 ├── catalog.dat                      # 表结构目录（原子写）
 ├── wal.log                          # 追加写 WAL，flush 后截断
 └── tables/
@@ -142,6 +143,7 @@ ZOLAP_HOST=0.0.0.0 ZOLAP_PORT=9200 ZOLAP_DATA_DIR=/data/z-olap ZOLAP_SYNC=true \
 | `POST` | `/flush` | 全库落盘 |
 | `POST` | `/query` | SQL 查询（`{"sql":"..."}`，返回 `columns/row_count/rows`） |
 | `GET` | `/stats` | 运行统计 |
+| `GET` | `/metrics` | Prometheus 文本格式指标（`text/plain; version=0.0.4`） |
 
 ### Java 客户端
 

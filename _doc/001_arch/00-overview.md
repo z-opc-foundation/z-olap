@@ -37,7 +37,8 @@ z-olap/
 ├── z-olap-server/                   # 独立服务端（可执行 fat jar）
 │   └── src/main/java/com/zifang/z/olap/server/
 │       ├── OlapServerApplication.java # 入口：环境变量装配 + shutdown hook
-│       └── OlapHttpServer.java        # JDK HttpServer 路由：/tables /query /flush /stats 等
+│       ├── OlapHttpServer.java        # JDK HttpServer 路由：/tables /query /flush /stats /metrics 等
+│       └── PrometheusMetrics.java     # OlapStats → Prometheus 文本格式渲染
 └── z-olap-client/                   # 远程客户端 SDK
     └── src/main/java/com/zifang/z/olap/client/
         └── OlapClient.java            # implements Olap，经 HTTP JSON 调服务端
@@ -47,7 +48,7 @@ z-olap/
 
 ### 3.1 表与分区 `OlapDb` / `TableSchema`
 
-- `OlapDb.open(dir)` / `open(dir, sync)` / `inMemory()`。
+- `OlapDb.open(dir)` / `open(dir, sync)` / `inMemory()`。磁盘模式下对 `dir/LOCK` 加 NIO `FileLock` 独占，同一目录第二实例打开即失败，`close()` 释放。
 - `createTable` / `createTableIfNotExists` / `dropTable` / `tables` / `tableSchema` / `hasTable` / `count` / `partitions`。
 - 分区列必须是 `LONG` 或 `TIMESTAMP`，分区宽度默认 `3_600_000ms`；分区起点为 `floorDiv(ts, millis) * millis`。
 
