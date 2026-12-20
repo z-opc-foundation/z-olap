@@ -55,9 +55,10 @@ z-olap/
 
 ### 3.2 写入与 WAL `Wal`
 
-- `append(table, row)` / `appendBatch(table, rows)`：整批先校验（未知列、重复列、非空列缺失、类型收敛、分区列非空），再写 WAL，再进内存分区。
-- WAL 帧 `[magic][seq][payloadLen][crc32][payload]`；启动重放时截断尾部半截/损坏帧，并跳过 seq 不大于段文件记录值（`persistedSeq`）的帧，flush/compact 中途崩溃不重复计数；已删表的帧跳过不截断后续帧。
-- `sync=true` 时 WAL 追加与段/catalog 写入走 fsync。
+- `append(table, row)` / `appendBatch(table, rows)`：读锁取表结构 → 锁外整批校验（未知列、重复列、非空列缺失、类型收敛、分区列非空）→ WAL 组提交 → 写锁内落内存分区；应用阶段按 `TableData` 身份校验，表被并发删除/重建时抛错不落内存。
+- WAL 帧 `[magic][seq][payloadLen][crc32][payload]`，payload 带版本与列类型序列（schema 指纹），同名表重建后旧帧重放时跳过；启动重放时截断尾部半截/损坏帧，并跳过 seq 不大于段文件记录值（`persistedSeq`）的帧，flush/compact 中途崩溃不重复计数；已删表的帧跳过不截断后续帧。
+- 组提交：帧写入与 fsync 在主写锁外（独立 WAL 锁 + Condition），sync=true 时 leader 线程一次 fsync 覆盖同组所有已写入帧，其余写者等条件变量；`wal.truncate()` 在写锁内再取 WAL 锁（固定次序无死锁环）。
+- `sync=true` 时 WAL 组提交与段/catalog 写入走 fsync。
 
 ### 3.3 列式段 `SegmentCodec`
 

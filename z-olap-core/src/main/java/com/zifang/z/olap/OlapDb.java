@@ -25,7 +25,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
@@ -55,6 +57,11 @@ public final class OlapDb implements Olap, AutoCloseable {
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock(true);
     private final Lock readLock = rwLock.readLock();
     private final Lock writeLock = rwLock.writeLock();
+    /** WAL 组提交锁：帧写入与 fsync 在主写锁外进行，leader 一次 fsync 覆盖同组所有帧。 */
+    private final ReentrantLock walLock = new ReentrantLock();
+    private final Condition walSynced = walLock.newCondition();
+    private long fsyncedSeq;
+    private boolean fsyncInProgress;
     private Wal wal;
     private boolean closed;
     private volatile int maxQueryResultRows = -1;
@@ -397,22 +404,61 @@ public final class OlapDb implements Olap, AutoCloseable {
         return appendBatch(table, List.of(row));
     }
 
+    /**
+     * 写入一批行。流程：读锁取表结构 → 锁外校验/类型收敛 → WAL 组提交（帧写入 + 并发写者共享一次
+     * fsync，全程不持有主写锁，sync=false 时不等待持久化）→ 主写锁内落到内存分区。
+     * 表被并发删除/重建时应用阶段按 TableData 身份校验失败并抛错；已写入的 WAL 帧由 schema
+     * 指纹在重放时跳过，不会串进重建后的同名新表。
+     */
     public int appendBatch(String table, List<Map<String, Object>> rows) {
+        if (rows == null) throw new OlapException("行列表不能为空");
+        if (rows.isEmpty()) return 0;
+        readLock.lock();
+        final TableData td;
+        try {
+            ensureOpen();
+            td = requireTableData(table);
+        } finally {
+            readLock.unlock();
+        }
+        List<Object[]> converted = new ArrayList<>(rows.size());
+        List<Long> partitions = new ArrayList<>(rows.size());
+        convertRows(td.schema, rows, converted, partitions);
+        if (memory) {
+            writeLock.lock();
+            try {
+                applyRows(table, td, converted, partitions, 0L);
+                return converted.size();
+            } finally {
+                writeLock.unlock();
+            }
+        }
+        long frameSeq = walAppendGroup(td.schema, converted);
         writeLock.lock();
         try {
-            return appendBatchLocked(table, rows);
+            applyRows(table, td, converted, partitions, frameSeq);
+            return converted.size();
         } finally {
             writeLock.unlock();
         }
     }
 
-    private int appendBatchLocked(String table, List<Map<String, Object>> rows) {
+    private void applyRows(String table, TableData td, List<Object[]> converted, List<Long> partitions,
+                           long frameSeq) {
         ensureOpen();
-        TableData td = requireTableData(table);
-        if (rows == null) throw new OlapException("行列表不能为空");
-        if (rows.isEmpty()) return 0;
-        List<Object[]> converted = new ArrayList<>(rows.size());
-        List<Long> partitions = new ArrayList<>(rows.size());
+        if (tables.get(norm(table)) != td) {
+            throw new OlapException("表已删除或重建: " + table);
+        }
+        for (int i = 0; i < converted.size(); i++) {
+            long part = partitions.get(i);
+            td.mem.computeIfAbsent(part, k -> new ArrayList<>()).add(converted.get(i));
+            if (frameSeq > 0) td.memSeq.merge(part, frameSeq, Math::max);
+        }
+        stats.ingestedRows += converted.size();
+    }
+
+    private static void convertRows(TableSchema schema, List<Map<String, Object>> rows,
+                                    List<Object[]> converted, List<Long> partitions) {
         for (Map<String, Object> row : rows) {
             if (row == null) throw new OlapException("行数据不能为空");
             Map<String, Object> normalized = new LinkedHashMap<>();
@@ -425,11 +471,11 @@ public final class OlapDb implements Olap, AutoCloseable {
                 normalized.put(k, e.getValue());
             }
             for (String k : normalized.keySet()) {
-                if (td.schema.indexOf(k) < 0) {
-                    throw new OlapException("表 " + td.schema.name() + " 不存在列: " + k);
+                if (schema.indexOf(k) < 0) {
+                    throw new OlapException("表 " + schema.name() + " 不存在列: " + k);
                 }
             }
-            List<ColumnDef> columns = td.schema.columns();
+            List<ColumnDef> columns = schema.columns();
             Object[] values = new Object[columns.size()];
             for (int c = 0; c < columns.size(); c++) {
                 ColumnDef def = columns.get(c);
@@ -444,21 +490,43 @@ public final class OlapDb implements Olap, AutoCloseable {
                     values[c] = def.type().coerce(raw, def.name());
                 }
             }
-            long partition = partitionOf(td.schema, values);
             converted.add(values);
-            partitions.add(partition);
+            partitions.add(partitionOf(schema, values));
         }
-        if (!memory) {
-            wal.append(td.schema, converted);
+    }
+
+    /** WAL 组提交：帧写入 + 共享 fsync（仅 sync=true 等待持久化），不持有主写锁。 */
+    private long walAppendGroup(TableSchema schema, List<Object[]> converted) {
+        walLock.lock();
+        try {
+            long frameSeq = wal.append(schema, converted);
+            if (!sync) return frameSeq;
+            while (fsyncedSeq < frameSeq) {
+                if (!fsyncInProgress) {
+                    fsyncInProgress = true;
+                    long target = wal.seq();
+                    walLock.unlock();
+                    try {
+                        wal.fsync();
+                    } finally {
+                        walLock.lock();
+                        fsyncInProgress = false;
+                        if (target > fsyncedSeq) fsyncedSeq = target;
+                        walSynced.signalAll();
+                    }
+                } else {
+                    try {
+                        walSynced.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new OlapException("写入等待被中断", e);
+                    }
+                }
+            }
+            return frameSeq;
+        } finally {
+            walLock.unlock();
         }
-        long frameSeq = memory ? 0L : wal.seq();
-        for (int i = 0; i < converted.size(); i++) {
-            long part = partitions.get(i);
-            td.mem.computeIfAbsent(part, k -> new ArrayList<>()).add(converted.get(i));
-            if (frameSeq > 0) td.memSeq.merge(part, frameSeq, Math::max);
-        }
-        stats.ingestedRows += converted.size();
-        return converted.size();
     }
 
     private static long partitionOf(TableSchema schema, Object[] values) {
@@ -486,7 +554,13 @@ public final class OlapDb implements Olap, AutoCloseable {
                 wrote |= tableWrote;
             }
             if (wrote || wal.bytes() > 0) {
-                wal.truncate();
+                // 截断 WAL 必须与并发写入者的帧写入互斥（写锁 → WAL 锁的固定次序，无死锁环）
+                walLock.lock();
+                try {
+                    wal.truncate();
+                } finally {
+                    walLock.unlock();
+                }
                 stats.flushes++;
             }
         } finally {

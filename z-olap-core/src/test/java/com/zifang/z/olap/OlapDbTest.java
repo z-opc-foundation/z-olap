@@ -575,6 +575,50 @@ class OlapDbTest {
         }
     }
 
+    @Test
+    void group_commit_concurrent_sync_writes_are_all_durable(@TempDir Path dir) throws Exception {
+        int threads = 6;
+        int batchesPerThread = 200;
+        int rowsPerBatch = 50;
+        long expected = (long) threads * batchesPerThread * rowsPerBatch;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (OlapDb db = OlapDb.open(dir, true)) {
+            db.createTable(kvSchema());
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                final int threadId = t;
+                futures.add(pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int b = 0; b < batchesPerThread; b++) {
+                            List<Map<String, Object>> batch = new ArrayList<>(rowsPerBatch);
+                            for (int r = 0; r < rowsPerBatch; r++) {
+                                batch.add(row("t" + threadId + "-" + b + "-" + r, (long) r));
+                            }
+                            db.appendBatch("kv", batch);
+                        }
+                    } catch (Throwable t2) {
+                        failure.compareAndSet(null, t2);
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> f : futures) f.get(60, TimeUnit.SECONDS);
+            assertNull(failure.get(), () -> "并发组提交失败: " + failure.get());
+            assertEquals(expected, db.count("kv"));
+            db.flush();
+            assertEquals(expected, db.count("kv"));
+        }
+        try (OlapDb recovered = OlapDb.open(dir, true)) {
+            assertEquals(expected, recovered.count("kv"));
+            assertEquals(expected,
+                    ((Number) recovered.query("SELECT COUNT(*) AS c FROM kv").get(0).get("c")).longValue());
+        }
+    }
+
     private static String hex(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         StringBuilder sb = new StringBuilder();

@@ -21,11 +21,15 @@ import java.util.zip.CRC32;
 
 /**
  * 追加写 WAL：帧格式 [magic][seq][payloadLen][crc32][payload]。
- * 打开时重放并截断崩溃产生的半截/损坏尾帧；seq 单调递增，段文件记录已持久化的最大 seq，
- * 重放时跳过 seq 不大于段记录值的帧，保证 flush/compact 中途崩溃不重复计数。
+ * 帧写入与 fsync 分离：{@link #append} 只写缓冲并刷到 OS 页缓存，调用方按组提交策略决定何时
+ * {@link #fsync}（多帧可共享一次 fsync）。打开时重放并截断崩溃产生的半截/损坏尾帧；
+ * seq 单调递增，段文件记录已持久化的最大 seq，重放时跳过 seq 不大于段记录值的帧，
+ * 保证 flush/compact 中途崩溃不重复计数。payload 携带 schema 指纹（版本 + 列类型序列），
+ * 表被删除/重建后旧帧在重放时跳过，不会串进同名新表。
  */
 final class Wal implements Closeable {
     static final int MAGIC = 0x5A4F4C58; // ZOLX
+    private static final int PAYLOAD_VERSION = 2;
     private static final int MAX_FRAME = 256 * 1024 * 1024;
     private static final int FRAME_HEADER = 20;
 
@@ -50,8 +54,9 @@ final class Wal implements Closeable {
         return seq;
     }
 
-    void append(TableSchema schema, List<Object[]> rows) {
-        if (rows.isEmpty()) return;
+    /** 写入一帧并刷到 OS 页缓存（不 fsync），返回分配的帧 seq。 */
+    long append(TableSchema schema, List<Object[]> rows) {
+        if (rows.isEmpty()) return 0;
         byte[] payload = encodePayload(schema, rows);
         CRC32 crc = new CRC32();
         crc.update(payload);
@@ -70,12 +75,20 @@ final class Wal implements Closeable {
             d.write(payload);
             d.flush();
             bytes += FRAME_HEADER + payload.length;
-            if (sync) {
-                rawOut.getFD().sync();
-            }
+            return frameSeq;
         } catch (IOException e) {
             seq--;
             throw new OlapException("写 WAL 失败: " + file, e);
+        }
+    }
+
+    /** 把已写入的帧持久化到磁盘（含此前所有已刷到页缓存的帧）。 */
+    void fsync() {
+        if (rawOut == null) return;
+        try {
+            rawOut.getFD().sync();
+        } catch (IOException e) {
+            throw new OlapException("WAL fsync 失败: " + file, e);
         }
     }
 
@@ -83,8 +96,13 @@ final class Wal implements Closeable {
         ByteArrayOutputStream bos = new ByteArrayOutputStream(256 + rows.size() * 64);
         try (DataOutputStream out = new DataOutputStream(bos)) {
             Binary.writeString(out, schema.name());
-            out.writeInt(rows.size());
+            out.writeInt(PAYLOAD_VERSION);
             List<ColumnDef> columns = schema.columns();
+            out.writeInt(columns.size());
+            for (ColumnDef column : columns) {
+                out.writeByte(column.type().ordinal());
+            }
+            out.writeInt(rows.size());
             for (Object[] row : rows) {
                 for (int c = 0; c < columns.size(); c++) {
                     Object value = row[c];
@@ -210,10 +228,24 @@ final class Wal implements Closeable {
             // 表已被删除：该帧视作有效但无落点，跳过而不是当作损坏截断后续帧
             return null;
         }
+        int payloadVersion = in.readInt();
+        if (payloadVersion != PAYLOAD_VERSION) {
+            return null;
+        }
+        int colCount = in.readInt();
+        List<ColumnDef> columns = schema.columns();
+        if (colCount != columns.size()) {
+            // 同名表已按不同结构重建：旧帧不重放进新表
+            return null;
+        }
+        for (int c = 0; c < colCount; c++) {
+            if (in.readByte() != columns.get(c).type().ordinal()) {
+                return null;
+            }
+        }
         int rowCount = in.readInt();
         if (rowCount < 0) throw new IOException("WAL 行数非法");
         List<Object[]> rows = new ArrayList<>(rowCount);
-        List<ColumnDef> columns = schema.columns();
         for (int r = 0; r < rowCount; r++) {
             Object[] row = new Object[columns.size()];
             for (int c = 0; c < columns.size(); c++) {
