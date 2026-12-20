@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 
 /**
@@ -49,10 +51,14 @@ public final class OlapDb implements Olap, AutoCloseable {
     private final Map<String, TableData> tables = new LinkedHashMap<>();
     private final AtomicLong segmentSeq = new AtomicLong();
     private final OlapStatsRecorder stats = new OlapStatsRecorder();
+    /** 公平读写锁：查询共享读锁可并发，写入/落盘/DDL 独占写锁。 */
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock(true);
+    private final Lock readLock = rwLock.readLock();
+    private final Lock writeLock = rwLock.writeLock();
     private Wal wal;
     private boolean closed;
-    private int maxQueryResultRows = -1;
-    private long maxQueryMillis = -1;
+    private volatile int maxQueryResultRows = -1;
+    private volatile long maxQueryMillis = -1;
     private java.util.concurrent.ScheduledExecutorService flusher;
 
     static final class TableData {
@@ -101,11 +107,30 @@ public final class OlapDb implements Olap, AutoCloseable {
 
     static final class OlapStatsRecorder {
         long flushes;
-        long queries;
+        final AtomicLong queries = new AtomicLong();
         long ingestedRows;
-        long scannedSegments;
-        long prunedSegments;
-        long deadlineNanos = Long.MAX_VALUE;
+        final AtomicLong scannedSegments = new AtomicLong();
+        final AtomicLong prunedSegments = new AtomicLong();
+        /** 每次查询独立截止时间（纳秒），按线程隔离以支持并发查询。 */
+        private final ThreadLocal<Long> deadlineNanos = new ThreadLocal<>();
+
+        void deadlineNanos(long deadline) {
+            if (deadline == Long.MAX_VALUE) deadlineNanos.remove();
+            else deadlineNanos.set(deadline);
+        }
+
+        long deadlineNanos() {
+            Long d = deadlineNanos.get();
+            return d == null ? Long.MAX_VALUE : d;
+        }
+
+        void recordScannedSegment() {
+            scannedSegments.incrementAndGet();
+        }
+
+        void recordPrunedSegment() {
+            prunedSegments.incrementAndGet();
+        }
     }
 
     private OlapDb(Path dir, boolean memory, boolean sync) {
@@ -189,135 +214,199 @@ public final class OlapDb implements Olap, AutoCloseable {
     }
 
     /** 设置查询结果最大行数上限（-1 表示不限）；超限抛 OlapException，防止大结果集 OOM。 */
-    public synchronized void setMaxQueryResultRows(int maxRows) {
+    public void setMaxQueryResultRows(int maxRows) {
         if (maxRows != -1 && maxRows <= 0) throw new IllegalArgumentException("maxQueryResultRows 必须为正数或 -1");
         this.maxQueryResultRows = maxRows;
     }
 
-    /** 设置单次查询超时毫秒（-1 表示不限）；超时抛 OlapException，避免慢查询长期占用写锁。 */
-    public synchronized void setMaxQueryMillis(long maxMillis) {
+    /** 设置单次查询超时毫秒（-1 表示不限）；超时抛 OlapException，避免慢查询长期占用读锁。 */
+    public void setMaxQueryMillis(long maxMillis) {
         if (maxMillis != -1 && maxMillis <= 0) throw new IllegalArgumentException("maxQueryMillis 必须为正数或 -1");
         this.maxQueryMillis = maxMillis;
     }
 
     /** 启动后台定时 flush（仅磁盘模式）；间隔必须为正数毫秒。 */
-    public synchronized void startAutoFlush(long intervalMillis) {
-        ensureOpen();
-        if (memory) return;
-        if (intervalMillis <= 0) throw new IllegalArgumentException("intervalMillis 必须为正数");
-        stopAutoFlush();
-        flusher = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "z-olap-auto-flush");
-            t.setDaemon(true);
-            return t;
-        });
-        flusher.scheduleWithFixedDelay(() -> {
-            try {
-                flush();
-            } catch (RuntimeException ignored) {
-            }
-        }, intervalMillis, intervalMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+    public void startAutoFlush(long intervalMillis) {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            if (memory) return;
+            if (intervalMillis <= 0) throw new IllegalArgumentException("intervalMillis 必须为正数");
+            stopAutoFlush();
+            flusher = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "z-olap-auto-flush");
+                t.setDaemon(true);
+                return t;
+            });
+            flusher.scheduleWithFixedDelay(() -> {
+                try {
+                    flush();
+                } catch (RuntimeException ignored) {
+                }
+            }, intervalMillis, intervalMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } finally {
+            writeLock.unlock();
+        }
     }
 
-    public synchronized void stopAutoFlush() {
-        if (flusher != null) {
-            flusher.shutdownNow();
-            flusher = null;
+    public void stopAutoFlush() {
+        writeLock.lock();
+        try {
+            if (flusher != null) {
+                flusher.shutdownNow();
+                flusher = null;
+            }
+        } finally {
+            writeLock.unlock();
         }
     }
 
     // ------------------------------------------------------------ DDL / 表管理
 
-    public synchronized void createTable(TableSchema schema) {
-        ensureOpen();
-        if (schema == null) throw new OlapException("表结构不能为空");
-        String key = norm(schema.name());
-        if (tables.containsKey(key)) {
-            throw new OlapException("表已存在: " + schema.name());
-        }
-        Path tableDir = memory ? null : segmentsRoot.resolve("t-" + hex(key));
-        if (!memory) {
-            try {
-                Files.createDirectories(tableDir);
-            } catch (IOException e) {
-                throw new OlapException("创建表目录失败: " + tableDir, e);
+    public void createTable(TableSchema schema) {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            if (schema == null) throw new OlapException("表结构不能为空");
+            String key = norm(schema.name());
+            if (tables.containsKey(key)) {
+                throw new OlapException("表已存在: " + schema.name());
             }
+            Path tableDir = memory ? null : segmentsRoot.resolve("t-" + hex(key));
+            if (!memory) {
+                try {
+                    Files.createDirectories(tableDir);
+                } catch (IOException e) {
+                    throw new OlapException("创建表目录失败: " + tableDir, e);
+                }
+            }
+            TableData td = new TableData(schema, tableDir);
+            tables.put(key, td);
+            if (!memory) {
+                try {
+                    saveCatalog();
+                } catch (RuntimeException e) {
+                    tables.remove(key);
+                    throw e;
+                }
+            }
+        } finally {
+            writeLock.unlock();
         }
-        TableData td = new TableData(schema, tableDir);
-        tables.put(key, td);
-        if (!memory) {
-            try {
+    }
+
+    public void createTableIfNotExists(TableSchema schema) {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            if (schema != null && !tables.containsKey(norm(schema.name()))) {
+                createTable(schema);
+            }
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    public void dropTable(String table) {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            String key = norm(table);
+            if (!tables.containsKey(key)) throw new OlapException("表不存在: " + table);
+            // 先 flush 截断 WAL，避免删表后遗留该表的旧帧在重名重建时被重放
+            if (!memory) flush();
+            TableData td = tables.remove(key);
+            if (!memory) {
                 saveCatalog();
-            } catch (RuntimeException e) {
-                tables.remove(key);
-                throw e;
+                if (td.dir != null) deleteRecursively(td.dir);
             }
+        } finally {
+            writeLock.unlock();
         }
     }
 
-    public synchronized void createTableIfNotExists(TableSchema schema) {
-        ensureOpen();
-        if (schema != null && !tables.containsKey(norm(schema.name()))) {
-            createTable(schema);
+    public void createTableIfAbsent(String table) {
+        readLock.lock();
+        try {
+            ensureOpen();
+            requireTableData(table);
+        } finally {
+            readLock.unlock();
         }
     }
 
-    public synchronized void dropTable(String table) {
-        ensureOpen();
-        String key = norm(table);
-        if (!tables.containsKey(key)) throw new OlapException("表不存在: " + table);
-        // 先 flush 截断 WAL，避免删表后遗留该表的旧帧在重名重建时被重放
-        if (!memory) flush();
-        TableData td = tables.remove(key);
-        if (!memory) {
-            saveCatalog();
-            if (td.dir != null) deleteRecursively(td.dir);
+    public List<String> tables() {
+        readLock.lock();
+        try {
+            List<String> out = new ArrayList<>();
+            for (TableData td : tables.values()) out.add(td.schema.name());
+            return Collections.unmodifiableList(out);
+        } finally {
+            readLock.unlock();
         }
     }
 
-    public synchronized void createTableIfAbsent(String table) {
-        ensureOpen();
-        requireTableData(table);
+    public TableSchema tableSchema(String table) {
+        readLock.lock();
+        try {
+            ensureOpen();
+            return requireTableData(table).schema;
+        } finally {
+            readLock.unlock();
+        }
     }
 
-    public synchronized List<String> tables() {
-        List<String> out = new ArrayList<>();
-        for (TableData td : tables.values()) out.add(td.schema.name());
-        return Collections.unmodifiableList(out);
+    public boolean hasTable(String table) {
+        readLock.lock();
+        try {
+            return tables.containsKey(norm(table));
+        } finally {
+            readLock.unlock();
+        }
     }
 
-    public synchronized TableSchema tableSchema(String table) {
-        ensureOpen();
-        return requireTableData(table).schema;
+    public long count(String table) {
+        readLock.lock();
+        try {
+            ensureOpen();
+            TableData td = requireTableData(table);
+            return td.memoryRows() + td.segmentRows();
+        } finally {
+            readLock.unlock();
+        }
     }
 
-    public synchronized boolean hasTable(String table) {
-        return tables.containsKey(norm(table));
-    }
-
-    public synchronized long count(String table) {
-        ensureOpen();
-        TableData td = requireTableData(table);
-        return td.memoryRows() + td.segmentRows();
-    }
-
-    public synchronized List<Long> partitions(String table) {
-        ensureOpen();
-        TableData td = requireTableData(table);
-        TreeMap<Long, Boolean> all = new TreeMap<>();
-        for (Long k : td.mem.keySet()) all.put(k, true);
-        for (Long k : td.segments.keySet()) all.put(k, true);
-        return Collections.unmodifiableList(new ArrayList<>(all.keySet()));
+    public List<Long> partitions(String table) {
+        readLock.lock();
+        try {
+            ensureOpen();
+            TableData td = requireTableData(table);
+            TreeMap<Long, Boolean> all = new TreeMap<>();
+            for (Long k : td.mem.keySet()) all.put(k, true);
+            for (Long k : td.segments.keySet()) all.put(k, true);
+            return Collections.unmodifiableList(new ArrayList<>(all.keySet()));
+        } finally {
+            readLock.unlock();
+        }
     }
 
     // ------------------------------------------------------------ 写入
 
-    public synchronized int append(String table, Map<String, Object> row) {
+    public int append(String table, Map<String, Object> row) {
         if (row == null) throw new OlapException("行数据不能为空");
         return appendBatch(table, List.of(row));
     }
 
-    public synchronized int appendBatch(String table, List<Map<String, Object>> rows) {
+    public int appendBatch(String table, List<Map<String, Object>> rows) {
+        writeLock.lock();
+        try {
+            return appendBatchLocked(table, rows);
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    private int appendBatchLocked(String table, List<Map<String, Object>> rows) {
         ensureOpen();
         TableData td = requireTableData(table);
         if (rows == null) throw new OlapException("行列表不能为空");
@@ -386,17 +475,22 @@ public final class OlapDb implements Olap, AutoCloseable {
 
     // ------------------------------------------------------------ 落盘 / 压缩 / 保留
 
-    public synchronized void flush() {
-        ensureOpen();
-        if (memory) return;
-        boolean wrote = false;
-        for (TableData td : tables.values()) {
-            boolean tableWrote = flushTable(td);
-            wrote |= tableWrote;
-        }
-        if (wrote || wal.bytes() > 0) {
-            wal.truncate();
-            stats.flushes++;
+    public void flush() {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            if (memory) return;
+            boolean wrote = false;
+            for (TableData td : tables.values()) {
+                boolean tableWrote = flushTable(td);
+                wrote |= tableWrote;
+            }
+            if (wrote || wal.bytes() > 0) {
+                wal.truncate();
+                stats.flushes++;
+            }
+        } finally {
+            writeLock.unlock();
         }
     }
 
@@ -426,108 +520,127 @@ public final class OlapDb implements Olap, AutoCloseable {
     }
 
     /** 合并每个分区内的多个段为一个段（先 flush 内存数据）。 */
-    public synchronized void compact(String table) {
-        ensureOpen();
-        if (!memory) flush();
-        TableData td = requireTableData(table);
-        if (memory) return;
-        for (Map.Entry<Long, List<SegmentCodec.SegmentMeta>> e : td.segments.entrySet()) {
-            List<SegmentCodec.SegmentMeta> list = e.getValue();
-            if (list.size() <= 1) continue;
-            List<Object[]> allRows = new ArrayList<>();
-            for (SegmentCodec.SegmentMeta meta : list) {
-                Object[][] cols = meta.data(td.schema);
-                for (int r = 0; r < meta.rowCount; r++) {
-                    Object[] row = new Object[cols.length];
-                    for (int c = 0; c < cols.length; c++) row[c] = cols[c][r];
-                    allRows.add(row);
+    public void compact(String table) {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            if (!memory) flush();
+            TableData td = requireTableData(table);
+            if (memory) return;
+            for (Map.Entry<Long, List<SegmentCodec.SegmentMeta>> e : td.segments.entrySet()) {
+                List<SegmentCodec.SegmentMeta> list = e.getValue();
+                if (list.size() <= 1) continue;
+                List<Object[]> allRows = new ArrayList<>();
+                for (SegmentCodec.SegmentMeta meta : list) {
+                    Object[][] cols = meta.data(td.schema);
+                    for (int r = 0; r < meta.rowCount; r++) {
+                        Object[] row = new Object[cols.length];
+                        for (int c = 0; c < cols.length; c++) row[c] = cols[c][r];
+                        allRows.add(row);
+                    }
                 }
-            }
-            List<Path> old = new ArrayList<>();
-            List<String> oldNames = new ArrayList<>();
-            for (SegmentCodec.SegmentMeta meta : list) {
-                old.add(meta.file);
-                oldNames.add(meta.file.getFileName().toString());
-            }
-            Path file = nextSegmentFile(td, e.getKey());
-            long walSeq = td.persistedSeq.getOrDefault(e.getKey(), 0L);
-            SegmentCodec.SegmentMeta merged =
-                    SegmentCodec.write(file, e.getKey(), td.schema, allRows, sync, walSeq, oldNames);
-            List<SegmentCodec.SegmentMeta> replacement = new ArrayList<>();
-            replacement.add(merged);
-            e.setValue(replacement);
-            for (Path p : old) {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
+                List<Path> old = new ArrayList<>();
+                List<String> oldNames = new ArrayList<>();
+                for (SegmentCodec.SegmentMeta meta : list) {
+                    old.add(meta.file);
+                    oldNames.add(meta.file.getFileName().toString());
                 }
-            }
-        }
-    }
-
-    /** 删除分区起点早于 cutoff 的整个分区（先 flush，保证不会从 WAL 复活）。 */
-    public synchronized int deletePartitionsBefore(String table, long cutoffMillis) {
-        ensureOpen();
-        if (!memory) flush();
-        TableData td = requireTableData(table);
-        int removed = 0;
-        List<Long> keys = new ArrayList<>();
-        for (Long key : td.mem.keySet()) if (key < cutoffMillis) keys.add(key);
-        for (Long key : td.segments.keySet()) if (key < cutoffMillis && !keys.contains(key)) keys.add(key);
-        for (Long key : keys) {
-            List<SegmentCodec.SegmentMeta> metas = td.segments.get(key);
-            if (metas != null) {
-                // 先删文件（持久化动作），崩溃后不会因段文件仍在而复活分区
-                for (SegmentCodec.SegmentMeta meta : metas) {
+                Path file = nextSegmentFile(td, e.getKey());
+                long walSeq = td.persistedSeq.getOrDefault(e.getKey(), 0L);
+                SegmentCodec.SegmentMeta merged =
+                        SegmentCodec.write(file, e.getKey(), td.schema, allRows, sync, walSeq, oldNames);
+                List<SegmentCodec.SegmentMeta> replacement = new ArrayList<>();
+                replacement.add(merged);
+                e.setValue(replacement);
+                for (Path p : old) {
                     try {
-                        Files.deleteIfExists(meta.file);
+                        Files.deleteIfExists(p);
                     } catch (IOException ignored) {
                     }
                 }
             }
-            td.mem.remove(key);
-            td.memSeq.remove(key);
-            td.persistedSeq.remove(key);
-            td.segments.remove(key);
-            removed++;
+        } finally {
+            writeLock.unlock();
         }
-        return removed;
+    }
+
+    /** 删除分区起点早于 cutoff 的整个分区（先 flush，保证不会从 WAL 复活）。 */
+    public int deletePartitionsBefore(String table, long cutoffMillis) {
+        writeLock.lock();
+        try {
+            ensureOpen();
+            if (!memory) flush();
+            TableData td = requireTableData(table);
+            int removed = 0;
+            List<Long> keys = new ArrayList<>();
+            for (Long key : td.mem.keySet()) if (key < cutoffMillis) keys.add(key);
+            for (Long key : td.segments.keySet()) if (key < cutoffMillis && !keys.contains(key)) keys.add(key);
+            for (Long key : keys) {
+                List<SegmentCodec.SegmentMeta> metas = td.segments.get(key);
+                if (metas != null) {
+                    // 先删文件（持久化动作），崩溃后不会因段文件仍在而复活分区
+                    for (SegmentCodec.SegmentMeta meta : metas) {
+                        try {
+                            Files.deleteIfExists(meta.file);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+                td.mem.remove(key);
+                td.memSeq.remove(key);
+                td.persistedSeq.remove(key);
+                td.segments.remove(key);
+                removed++;
+            }
+            return removed;
+        } finally {
+            writeLock.unlock();
+        }
     }
 
     // ------------------------------------------------------------ 查询
 
-    public synchronized List<Map<String, Object>> query(String sql) {
-        ensureOpen();
-        stats.queries++;
-        long timeout = maxQueryMillis;
-        long previousDeadline = stats.deadlineNanos;
-        stats.deadlineNanos = timeout > 0 ? System.nanoTime() + timeout * 1_000_000L : Long.MAX_VALUE;
+    public List<Map<String, Object>> query(String sql) {
+        readLock.lock();
         try {
-            List<Map<String, Object>> out = SqlEngine.execute(this, sql, stats);
-            int limit = maxQueryResultRows;
-            if (limit > 0 && out.size() > limit) {
-                throw new OlapException("查询结果行数 " + out.size() + " 超过上限 " + limit);
+            ensureOpen();
+            stats.queries.incrementAndGet();
+            long timeout = maxQueryMillis;
+            stats.deadlineNanos(timeout > 0 ? System.nanoTime() + timeout * 1_000_000L : Long.MAX_VALUE);
+            try {
+                List<Map<String, Object>> out = SqlEngine.execute(this, sql, stats);
+                int limit = maxQueryResultRows;
+                if (limit > 0 && out.size() > limit) {
+                    throw new OlapException("查询结果行数 " + out.size() + " 超过上限 " + limit);
+                }
+                return out;
+            } finally {
+                stats.deadlineNanos(Long.MAX_VALUE);
             }
-            return out;
         } finally {
-            stats.deadlineNanos = previousDeadline;
+            readLock.unlock();
         }
     }
 
-    public synchronized OlapStats stats() {
-        long rows = 0;
-        long memoryRows = 0;
-        int segments = 0;
-        long segmentBytes = 0;
-        for (TableData td : tables.values()) {
-            memoryRows += td.memoryRows();
-            rows += td.memoryRows() + td.segmentRows();
-            segments += td.segmentCount();
-            segmentBytes += td.segmentBytes();
+    public OlapStats stats() {
+        readLock.lock();
+        try {
+            long rows = 0;
+            long memoryRows = 0;
+            int segments = 0;
+            long segmentBytes = 0;
+            for (TableData td : tables.values()) {
+                memoryRows += td.memoryRows();
+                rows += td.memoryRows() + td.segmentRows();
+                segments += td.segmentCount();
+                segmentBytes += td.segmentBytes();
+            }
+            return new OlapStats(tables.size(), rows, memoryRows, segments, segmentBytes,
+                    wal == null ? 0 : wal.bytes(), stats.flushes, stats.queries.get(), stats.ingestedRows,
+                    stats.scannedSegments.get(), stats.prunedSegments.get());
+        } finally {
+            readLock.unlock();
         }
-        return new OlapStats(tables.size(), rows, memoryRows, segments, segmentBytes,
-                wal == null ? 0 : wal.bytes(), stats.flushes, stats.queries, stats.ingestedRows,
-                stats.scannedSegments, stats.prunedSegments);
     }
 
     // ------------------------------------------------------------ 内部
@@ -730,23 +843,33 @@ public final class OlapDb implements Olap, AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        if (closed) return;
-        stopAutoFlush();
+    public void close() {
+        writeLock.lock();
         try {
-            flush();
-        } catch (RuntimeException ignored) {
+            if (closed) return;
+            stopAutoFlush();
+            try {
+                flush();
+            } catch (RuntimeException ignored) {
+            }
+            if (wal != null) wal.close();
+            releaseDirLock();
+            closed = true;
+        } finally {
+            writeLock.unlock();
         }
-        if (wal != null) wal.close();
-        releaseDirLock();
-        closed = true;
     }
 
     /** 测试用：模拟进程崩溃——不 flush，只关闭 WAL 句柄并释放目录锁。 */
-    synchronized void simulateCrash() {
-        if (closed) return;
-        if (wal != null) wal.close();
-        releaseDirLock();
-        closed = true;
+    void simulateCrash() {
+        writeLock.lock();
+        try {
+            if (closed) return;
+            if (wal != null) wal.close();
+            releaseDirLock();
+            closed = true;
+        } finally {
+            writeLock.unlock();
+        }
     }
 }

@@ -11,10 +11,17 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -466,6 +473,63 @@ class OlapDbTest {
             assertTrue(ex.getMessage().contains("超时"), ex.getMessage());
             db.setMaxQueryMillis(-1);
             assertEquals(200_000L, ((Number) db.query("SELECT COUNT(*) AS c FROM big").get(0).get("c")).longValue());
+        }
+    }
+
+    @Test
+    void concurrent_queries_and_writes_are_safe(@TempDir Path dir) throws Exception {
+        int writers = 4;
+        int rowsPerWriter = 250;
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (OlapDb db = OlapDb.open(dir, false)) {
+            db.createTable(kvSchema());
+            db.appendBatch("kv", List.of(row("seed", 0L)));
+            db.flush();
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<?>> futures = new ArrayList<>();
+            for (int w = 0; w < writers; w++) {
+                final int writerId = w;
+                futures.add(pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < rowsPerWriter; i++) {
+                            db.append("kv", row("w" + writerId + "-" + i, (long) i));
+                        }
+                    } catch (Throwable t) {
+                        failure.compareAndSet(null, t);
+                    }
+                    return null;
+                }));
+            }
+            for (int r = 0; r < 4; r++) {
+                futures.add(pool.submit(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < 300; i++) {
+                            List<Map<String, Object>> out = db.query("SELECT COUNT(*) AS c FROM kv");
+                            assertEquals(1, out.size());
+                            long c = ((Number) out.get(0).get("c")).longValue();
+                            assertTrue(c >= 1);
+                            db.query("SELECT k, SUM(v) AS s FROM kv GROUP BY k LIMIT 5");
+                            db.stats();
+                        }
+                    } catch (Throwable t) {
+                        failure.compareAndSet(null, t);
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> f : futures) f.get(30, TimeUnit.SECONDS);
+            assertNull(failure.get(), () -> "并发执行失败: " + failure.get());
+            assertEquals(1L + (long) writers * rowsPerWriter, db.count("kv"));
+            db.flush();
+            assertEquals(1L + (long) writers * rowsPerWriter, db.count("kv"));
+            assertEquals(1L + (long) writers * rowsPerWriter,
+                    ((Number) db.query("SELECT COUNT(*) AS c FROM kv").get(0).get("c")).longValue());
+        } finally {
+            pool.shutdownNow();
         }
     }
 

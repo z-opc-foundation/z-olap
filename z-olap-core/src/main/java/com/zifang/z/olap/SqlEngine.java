@@ -427,10 +427,10 @@ final class SqlEngine {
             for (SegmentCodec.SegmentMeta meta : list) {
                 checkDeadline(recorder);
                 if (q.where() != null && !canMatch(q.where(), meta, schema)) {
-                    recorder.prunedSegments++;
+                    recorder.recordPrunedSegment();
                     continue;
                 }
-                recorder.scannedSegments++;
+                recorder.recordScannedSegment();
                 Object[][] columns = meta.data(schema);
                 for (int r = 0; r < meta.rowCount; r++) {
                     if ((++checked & 1023) == 0) checkDeadline(recorder);
@@ -443,7 +443,7 @@ final class SqlEngine {
     }
 
     private static void checkDeadline(OlapDb.OlapStatsRecorder recorder) {
-        if (recorder != null && System.nanoTime() > recorder.deadlineNanos) {
+        if (recorder != null && System.nanoTime() > recorder.deadlineNanos()) {
             throw new OlapException("查询超时");
         }
     }

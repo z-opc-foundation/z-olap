@@ -22,6 +22,7 @@
 - **段级裁剪**：扫描前用 WHERE 条件与段/列的 `min / max / nullCount` 做保守判定，命中不了直接跳过并计入 `prunedSegments`。
 - **落盘 / 压缩 / 保留**：`flush()` 将各表内存行写成分区列式段并截断 WAL；`compact(table)` 合并分区内多段为一个段；`deletePartitionsBefore(table, cutoff)` 删除分区起点早于 cutoff 的整个分区（先 flush，避免重开复活）。
 - **自带观测**：`OlapStats` 暴露表数、总行数、内存行数、段数、段字节、WAL 字节、flush 次数、查询次数、累计写入行数、扫描段数与裁剪段数。
+- **并发模型**：公平读写锁，多个查询共享读锁可并行执行（同一段数据懒加载加锁只解码一次），写入 / flush / compact / 保留清理 / DDL 独占写锁；单条查询内部单线程执行。
 - **内存库**：`OlapDb.inMemory()`，无 WAL/磁盘写入，`flush()` 为 no-op。
 
 ## 快速开始
@@ -179,7 +180,7 @@ try (Olap olap = new OlapClient("http://127.0.0.1:9200")) {
 
 ## 边界
 
-- 不提供：分布式/多副本、JOIN、子查询、二级索引、点更新/删除单行、事务隔离级别、并行查询。
+- 不提供：分布式/多副本、JOIN、子查询、二级索引、点更新/删除单行、事务隔离级别、单条查询内部的并行执行。
 - 查询只扫内存行与列式段，聚合在单线程完成；段级裁剪仅基于分区与列 `min/max/nullCount`。
 - 服务端 HTTP 面默认回环且无鉴权，按「内网/同机调用」定位；对外暴露需自行前置网关与鉴权。
 - Maven Central 坐标：`io.github.yuku123:z-olap:1.0.0`（子模块 `z-olap-core` / `z-olap-protocol` / `z-olap-server` / `z-olap-client`）；当前尚未发布到中央仓库（组织月度文件配额用尽，2027-01-01 重置后需重跑 `mvn -Pcentral clean deploy`）。

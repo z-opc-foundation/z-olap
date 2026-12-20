@@ -77,7 +77,7 @@ final class SegmentCodec {
         final long fileBytes;
         final long walSeq;
         final List<String> supersedes;
-        private Object[][] data;
+        private volatile Object[][] data;
 
         SegmentMeta(Path file, long partitionStart, int rowCount, List<ColumnMeta> columns, long fileBytes,
                     long walSeq, List<String> supersedes) {
@@ -91,10 +91,17 @@ final class SegmentCodec {
         }
 
         Object[][] data(TableSchema schema) {
-            if (data == null) {
-                data = loadData(this, schema);
+            Object[][] d = data;
+            if (d == null) {
+                synchronized (this) {
+                    d = data;
+                    if (d == null) {
+                        d = loadData(this, schema);
+                        data = d;
+                    }
+                }
             }
-            return data;
+            return d;
         }
 
     }
