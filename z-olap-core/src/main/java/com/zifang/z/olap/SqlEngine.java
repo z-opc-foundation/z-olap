@@ -411,9 +411,12 @@ final class SqlEngine {
     private static void scan(BoundQuery q, OlapDb.TableData td, OlapDb.OlapStatsRecorder recorder,
                              RowConsumer consumer) {
         TableSchema schema = q.schema();
+        checkDeadline(recorder);
         // 内存行：按分区顺序
+        int checked = 0;
         for (List<Object[]> rows : td.mem.values()) {
             for (Object[] row : rows) {
+                if ((++checked & 1023) == 0) checkDeadline(recorder);
                 if (q.where() == null || test(q.where(), row)) {
                     if (!consumer.accept(row, -1, null)) return;
                 }
@@ -422,6 +425,7 @@ final class SqlEngine {
         // 列式段：先做段级 min/max 裁剪，命中后再解码列数据
         for (List<SegmentCodec.SegmentMeta> list : td.segments.values()) {
             for (SegmentCodec.SegmentMeta meta : list) {
+                checkDeadline(recorder);
                 if (q.where() != null && !canMatch(q.where(), meta, schema)) {
                     recorder.prunedSegments++;
                     continue;
@@ -429,11 +433,18 @@ final class SqlEngine {
                 recorder.scannedSegments++;
                 Object[][] columns = meta.data(schema);
                 for (int r = 0; r < meta.rowCount; r++) {
+                    if ((++checked & 1023) == 0) checkDeadline(recorder);
                     if (q.where() == null || test(q.where(), columns, r)) {
                         if (!consumer.accept(null, r, columns)) return;
                     }
                 }
             }
+        }
+    }
+
+    private static void checkDeadline(OlapDb.OlapStatsRecorder recorder) {
+        if (recorder != null && System.nanoTime() > recorder.deadlineNanos) {
+            throw new OlapException("查询超时");
         }
     }
 

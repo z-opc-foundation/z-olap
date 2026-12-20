@@ -52,6 +52,7 @@ public final class OlapDb implements Olap, AutoCloseable {
     private Wal wal;
     private boolean closed;
     private int maxQueryResultRows = -1;
+    private long maxQueryMillis = -1;
     private java.util.concurrent.ScheduledExecutorService flusher;
 
     static final class TableData {
@@ -104,6 +105,7 @@ public final class OlapDb implements Olap, AutoCloseable {
         long ingestedRows;
         long scannedSegments;
         long prunedSegments;
+        long deadlineNanos = Long.MAX_VALUE;
     }
 
     private OlapDb(Path dir, boolean memory, boolean sync) {
@@ -190,6 +192,12 @@ public final class OlapDb implements Olap, AutoCloseable {
     public synchronized void setMaxQueryResultRows(int maxRows) {
         if (maxRows != -1 && maxRows <= 0) throw new IllegalArgumentException("maxQueryResultRows 必须为正数或 -1");
         this.maxQueryResultRows = maxRows;
+    }
+
+    /** 设置单次查询超时毫秒（-1 表示不限）；超时抛 OlapException，避免慢查询长期占用写锁。 */
+    public synchronized void setMaxQueryMillis(long maxMillis) {
+        if (maxMillis != -1 && maxMillis <= 0) throw new IllegalArgumentException("maxQueryMillis 必须为正数或 -1");
+        this.maxQueryMillis = maxMillis;
     }
 
     /** 启动后台定时 flush（仅磁盘模式）；间隔必须为正数毫秒。 */
@@ -491,12 +499,19 @@ public final class OlapDb implements Olap, AutoCloseable {
     public synchronized List<Map<String, Object>> query(String sql) {
         ensureOpen();
         stats.queries++;
-        List<Map<String, Object>> out = SqlEngine.execute(this, sql, stats);
-        int limit = maxQueryResultRows;
-        if (limit > 0 && out.size() > limit) {
-            throw new OlapException("查询结果行数 " + out.size() + " 超过上限 " + limit);
+        long timeout = maxQueryMillis;
+        long previousDeadline = stats.deadlineNanos;
+        stats.deadlineNanos = timeout > 0 ? System.nanoTime() + timeout * 1_000_000L : Long.MAX_VALUE;
+        try {
+            List<Map<String, Object>> out = SqlEngine.execute(this, sql, stats);
+            int limit = maxQueryResultRows;
+            if (limit > 0 && out.size() > limit) {
+                throw new OlapException("查询结果行数 " + out.size() + " 超过上限 " + limit);
+            }
+            return out;
+        } finally {
+            stats.deadlineNanos = previousDeadline;
         }
-        return out;
     }
 
     public synchronized OlapStats stats() {

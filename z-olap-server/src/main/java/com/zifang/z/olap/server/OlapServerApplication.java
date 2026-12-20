@@ -17,12 +17,13 @@ import java.util.Properties;
  *   <li>{@code ZOLAP_HOST}（默认 {@code 127.0.0.1}，显式声明 {@code 0.0.0.0} 才对外暴露）</li>
  *   <li>{@code ZOLAP_PORT}（默认 {@code 9200}，{@code 0} = 内核随机）</li>
  *   <li>{@code ZOLAP_DATA_DIR}（默认 {@code /data/z-olap}）</li>
- *   <li>{@code ZOLAP_SYNC}（{@code true} 时 WAL 与段写入 fsync）</li>
+ *   <li>{@code ZOLAP_SYNC}（默认 {@code true}：WAL 与段写入 fsync；显式 {@code false} 可关闭换取吞吐）</li>
  *   <li>{@code ZOLAP_AUTH_TOKEN}（非空时除 /health 外需 {@code Authorization: Bearer <token>}）</li>
  *   <li>{@code ZOLAP_MAX_BODY_BYTES}（请求体上限，默认 32 MiB）</li>
  *   <li>{@code ZOLAP_HTTP_THREADS}（HTTP 工作线程数，默认 8）</li>
  *   <li>{@code ZOLAP_AUTO_FLUSH_MS}（后台定时 flush 间隔毫秒，0/未设 = 关闭）</li>
  *   <li>{@code ZOLAP_MAX_QUERY_ROWS}（查询结果行数上限，-1/未设 = 不限）</li>
+ *   <li>{@code ZOLAP_MAX_QUERY_MS}（单次查询超时毫秒，-1/未设 = 不限）</li>
  * </ul>
  */
 public final class OlapServerApplication {
@@ -43,16 +44,18 @@ public final class OlapServerApplication {
         String host = normalizeHost(env.get("ZOLAP_HOST"));
         String dataDir = valueOr(env.get("ZOLAP_DATA_DIR"), DEFAULT_DATA_DIR).trim();
         if (dataDir.isEmpty()) dataDir = DEFAULT_DATA_DIR;
-        boolean sync = Boolean.parseBoolean(valueOr(env.get("ZOLAP_SYNC"), "false").trim());
+        boolean sync = !"false".equalsIgnoreCase(valueOr(env.get("ZOLAP_SYNC"), "true").trim());
         String authToken = env.get("ZOLAP_AUTH_TOKEN");
         long maxBodyBytes = parseMaxBody(env.get("ZOLAP_MAX_BODY_BYTES"));
         int httpThreads = parseHttpThreads(env.get("ZOLAP_HTTP_THREADS"));
         long autoFlushMs = parseAutoFlush(env.get("ZOLAP_AUTO_FLUSH_MS"));
         int maxQueryRows = parseMaxQueryRows(env.get("ZOLAP_MAX_QUERY_ROWS"));
+        long maxQueryMillis = parseMaxQueryMillis(env.get("ZOLAP_MAX_QUERY_MS"));
         String version = readVersion();
 
         OlapDb db = OlapDb.open(Path.of(dataDir), sync);
         if (maxQueryRows > 0) db.setMaxQueryResultRows(maxQueryRows);
+        if (maxQueryMillis > 0) db.setMaxQueryMillis(maxQueryMillis);
         if (autoFlushMs > 0) db.startAutoFlush(autoFlushMs);
         OlapHttpServer http = new OlapHttpServer(db, dataDir, version, System.currentTimeMillis(),
                 authToken, maxBodyBytes, httpThreads);
@@ -159,6 +162,18 @@ public final class OlapServerApplication {
             throw new IllegalArgumentException("ZOLAP_MAX_QUERY_ROWS 不是整数: \"" + raw + "\"");
         }
         if (v != -1 && v <= 0) throw new IllegalArgumentException("ZOLAP_MAX_QUERY_ROWS 必须为正数或 -1: " + v);
+        return v;
+    }
+
+    static long parseMaxQueryMillis(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return -1L;
+        long v;
+        try {
+            v = Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("ZOLAP_MAX_QUERY_MS 不是整数: \"" + raw + "\"");
+        }
+        if (v != -1 && v <= 0) throw new IllegalArgumentException("ZOLAP_MAX_QUERY_MS 必须为正数或 -1: " + v);
         return v;
     }
 

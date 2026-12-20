@@ -36,6 +36,9 @@ class OlapServerApplicationTest {
         assertThrows(IllegalArgumentException.class, () -> OlapServerApplication.parseHttpThreads("0"));
         assertThrows(IllegalArgumentException.class, () -> OlapServerApplication.parseAutoFlush("-5"));
         assertThrows(IllegalArgumentException.class, () -> OlapServerApplication.parseMaxQueryRows("0"));
+        assertThrows(IllegalArgumentException.class, () -> OlapServerApplication.parseMaxQueryMillis("0"));
+        assertThrows(IllegalArgumentException.class, () -> OlapServerApplication.parseMaxQueryMillis("abc"));
+        assertEquals(-1L, OlapServerApplication.parseMaxQueryMillis(null));
         assertEquals(-1, OlapServerApplication.parseMaxQueryRows(null));
         assertEquals(0L, OlapServerApplication.parseAutoFlush(null));
         assertEquals(8, OlapServerApplication.parseHttpThreads(" "));

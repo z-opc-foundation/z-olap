@@ -31,6 +31,7 @@ final class Wal implements Closeable {
 
     private final Path file;
     private final boolean sync;
+    private FileOutputStream rawOut;
     private OutputStream out;
     private long bytes;
     private long seq;
@@ -57,7 +58,8 @@ final class Wal implements Closeable {
         try {
             if (out == null) {
                 Files.createDirectories(file.getParent());
-                out = new BufferedOutputStream(new FileOutputStream(file.toFile(), true), 64 * 1024);
+                rawOut = new FileOutputStream(file.toFile(), true);
+                out = new BufferedOutputStream(rawOut, 64 * 1024);
             }
             long frameSeq = ++seq;
             DataOutputStream d = new DataOutputStream(out);
@@ -69,17 +71,11 @@ final class Wal implements Closeable {
             d.flush();
             bytes += FRAME_HEADER + payload.length;
             if (sync) {
-                forceFile();
+                rawOut.getFD().sync();
             }
         } catch (IOException e) {
             seq--;
             throw new OlapException("写 WAL 失败: " + file, e);
-        }
-    }
-
-    private void forceFile() throws IOException {
-        try (FileOutputStream fos = new FileOutputStream(file.toFile(), true)) {
-            fos.getFD().sync();
         }
     }
 
@@ -272,6 +268,7 @@ final class Wal implements Closeable {
             } catch (IOException ignored) {
             }
             out = null;
+            rawOut = null;
         }
     }
 }

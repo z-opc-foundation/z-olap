@@ -443,6 +443,32 @@ class OlapDbTest {
         }
     }
 
+    @Test
+    void max_query_millis_aborts_slow_scan() {
+        try (OlapDb db = OlapDb.inMemory()) {
+            db.createTable(TableSchema.builder("big")
+                    .column("id", ColumnType.LONG, false)
+                    .column("name", ColumnType.STRING)
+                    .build());
+            List<Map<String, Object>> batch = new ArrayList<>();
+            for (long i = 0; i < 200_000; i++) {
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("id", i);
+                r.put("name", "row-" + i + "-abcdefghijklmnopqrstuvwxyz");
+                batch.add(r);
+            }
+            db.appendBatch("big", batch);
+            assertThrows(IllegalArgumentException.class, () -> db.setMaxQueryMillis(0));
+            assertEquals(1, db.query("SELECT COUNT(*) AS c FROM big WHERE name LIKE '%xyz'").size());
+            db.setMaxQueryMillis(1);
+            OlapException ex = assertThrows(OlapException.class,
+                    () -> db.query("SELECT COUNT(*) AS c FROM big WHERE name LIKE '%a%b%c%'"));
+            assertTrue(ex.getMessage().contains("超时"), ex.getMessage());
+            db.setMaxQueryMillis(-1);
+            assertEquals(200_000L, ((Number) db.query("SELECT COUNT(*) AS c FROM big").get(0).get("c")).longValue());
+        }
+    }
+
     private static String hex(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         StringBuilder sb = new StringBuilder();
