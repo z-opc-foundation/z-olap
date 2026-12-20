@@ -43,21 +43,40 @@ import java.util.concurrent.Executors;
  *   <li>{@code GET  /stats}                     —— 运行统计</li>
  *   <li>{@code GET  /metrics}                   —— Prometheus 文本格式指标</li>
  * </ul>
+ * <p>配置了 {@code authToken} 时除 {@code /health} 外所有请求需带 {@code Authorization: Bearer <token>}。
  */
 public final class OlapHttpServer {
+
+    public static final long DEFAULT_MAX_BODY_BYTES = 32L * 1024 * 1024;
 
     private final Olap db;
     private final String dataDir;
     private final String version;
     private final long startedAtMillis;
+    private final String authToken;
+    private final long maxBodyBytes;
     private volatile int boundPort = -1;
 
     public OlapHttpServer(Olap db, String dataDir, String version, long startedAtMillis) {
+        this(db, dataDir, version, startedAtMillis, null, DEFAULT_MAX_BODY_BYTES);
+    }
+
+    public OlapHttpServer(Olap db, String dataDir, String version, long startedAtMillis,
+                          String authToken, long maxBodyBytes) {
         if (db == null) throw new IllegalArgumentException("db 不能为空");
+        if (maxBodyBytes <= 0) throw new IllegalArgumentException("maxBodyBytes 必须为正数");
         this.db = db;
         this.dataDir = dataDir;
         this.version = version;
         this.startedAtMillis = startedAtMillis;
+        String token = authToken == null ? "" : authToken.trim();
+        this.authToken = token.isEmpty() ? null : token;
+        this.maxBodyBytes = maxBodyBytes;
+    }
+
+    /** 是否启用了 Bearer 鉴权。 */
+    public boolean authEnabled() {
+        return authToken != null;
     }
 
     /** 实际绑定的端口（0 让内核挑时也能报回来）。 */
@@ -84,9 +103,16 @@ public final class OlapHttpServer {
             String method = ex.getRequestMethod().toUpperCase(Locale.ROOT);
             String path = ex.getRequestURI().getPath();
             if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
+            if (!path.equals("/health") && !authorized(ex)) {
+                ex.getResponseHeaders().set("WWW-Authenticate", "Bearer");
+                sendError(ex, 401, "unauthorized");
+                return;
+            }
             route(ex, method, path);
         } catch (MethodNotAllowed e) {
             sendError(ex, 405, e.getMessage());
+        } catch (PayloadTooLarge e) {
+            sendError(ex, 413, e.getMessage());
         } catch (OlapException e) {
             sendError(ex, statusOf(e), e.getMessage());
         } catch (IllegalArgumentException e) {
@@ -96,6 +122,18 @@ public final class OlapHttpServer {
         } finally {
             ex.close();
         }
+    }
+
+    private boolean authorized(HttpExchange ex) {
+        if (authToken == null) return true;
+        String header = ex.getRequestHeaders().getFirst("Authorization");
+        if (header == null) return false;
+        String prefix = "Bearer ";
+        if (!header.regionMatches(true, 0, prefix, 0, prefix.length())) return false;
+        String presented = header.substring(prefix.length()).trim();
+        return java.security.MessageDigest.isEqual(
+                presented.getBytes(StandardCharsets.UTF_8),
+                authToken.getBytes(StandardCharsets.UTF_8));
     }
 
     private static int statusOf(OlapException e) {
@@ -246,16 +284,32 @@ public final class OlapHttpServer {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> readBody(HttpExchange ex) throws IOException {
-        byte[] bytes;
-        try (InputStream in = ex.getRequestBody()) {
-            bytes = in.readAllBytes();
-        }
+        byte[] bytes = readLimited(ex);
         if (bytes.length == 0) return new LinkedHashMap<>();
         String text = new String(bytes, StandardCharsets.UTF_8).trim();
         if (text.isEmpty()) return new LinkedHashMap<>();
         Object parsed = Json.parse(text);
         if (!(parsed instanceof Map)) throw new IllegalArgumentException("请求体必须是 JSON 对象");
         return (Map<String, Object>) parsed;
+    }
+
+    private byte[] readLimited(HttpExchange ex) throws IOException {
+        String declared = ex.getRequestHeaders().getFirst("Content-Length");
+        if (declared != null) {
+            try {
+                if (Long.parseLong(declared.trim()) > maxBodyBytes) {
+                    throw new PayloadTooLarge("请求体超过上限 " + maxBodyBytes + " 字节");
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        try (InputStream in = ex.getRequestBody()) {
+            byte[] buf = in.readNBytes((int) Math.min(maxBodyBytes + 1, Integer.MAX_VALUE));
+            if (buf.length > maxBodyBytes) {
+                throw new PayloadTooLarge("请求体超过上限 " + maxBodyBytes + " 字节");
+            }
+            return buf;
+        }
     }
 
     private static void requireMethod(String method, String expected) {
@@ -298,6 +352,13 @@ public final class OlapHttpServer {
     private static final class MethodNotAllowed extends OlapException {
         MethodNotAllowed(String method) {
             super("Method not allowed: " + method);
+        }
+    }
+
+    /** 请求体超限。 */
+    private static final class PayloadTooLarge extends RuntimeException {
+        PayloadTooLarge(String message) {
+            super(message);
         }
     }
 

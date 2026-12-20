@@ -337,4 +337,86 @@ class OlapDbTest {
             assertEquals(1, reopened.count("kv"));
         }
     }
+
+    @Test
+    void crash_between_segment_write_and_wal_truncate_does_not_duplicate_rows(@TempDir Path dir) throws Exception {
+        OlapDb db = OlapDb.open(dir);
+        db.createTable(kvSchema());
+        db.appendBatch("kv", List.of(row("a", 1L), row("b", 2L)));
+        Path wal = dir.resolve("wal.log");
+        byte[] walWithFrame = Files.readAllBytes(wal);
+        db.flush();
+        db.simulateCrash();
+        // 模拟 flush 写完段后、截断 WAL 前崩溃：WAL 仍含已落盘帧
+        Files.write(wal, walWithFrame);
+        try (OlapDb recovered = OlapDb.open(dir)) {
+            assertEquals(2, recovered.count("kv"));
+            assertEquals(2L, recovered.query("SELECT COUNT(*) AS n FROM kv").get(0).get("n"));
+        }
+    }
+
+    @Test
+    void crash_after_compact_write_before_old_segment_delete_does_not_double_rows(@TempDir Path dir) throws Exception {
+       OlapDb db = OlapDb.open(dir);
+        db.createTable(kvSchema());
+        db.appendBatch("kv", List.of(row("a", 1L), row("b", 2L)));
+        db.flush();
+        db.appendBatch("kv", List.of(row("c", 3L)));
+        db.flush();
+        Path tableDir = dir.resolve("tables").resolve("t-" + hex("kv"));
+        List<Path> oldSegments = Files.list(tableDir)
+                .filter(p -> p.getFileName().toString().endsWith(".zol")).toList();
+        assertEquals(2, oldSegments.size());
+        Path copyOld1 = dir.resolve("old1.copy");
+        Path copyOld2 = dir.resolve("old2.copy");
+        Files.copy(oldSegments.get(0), copyOld1);
+        Files.copy(oldSegments.get(1), copyOld2);
+        db.compact("kv");
+        db.simulateCrash();
+        // 模拟压缩后旧段未删：把旧段放回去
+        Files.copy(copyOld1, tableDir.resolve(oldSegments.get(0).getFileName()));
+        Files.copy(copyOld2, tableDir.resolve(oldSegments.get(1).getFileName()));
+        try (OlapDb recovered = OlapDb.open(dir)) {
+            assertEquals(3, recovered.count("kv"));
+            assertEquals(1, recovered.stats().segments());
+        }
+    }
+
+    @Test
+    void deleted_table_wal_frames_do_not_truncate_later_frames(@TempDir Path dir) {
+        OlapDb db = OlapDb.open(dir);
+        TableSchema other = TableSchema.builder("other").column("k", ColumnType.STRING, false).build();
+        db.createTable(kvSchema());
+        db.createTable(other);
+        db.append("kv", row("gone", 1L));
+        db.dropTable("kv");
+        db.append("other", Map.of("k", "kept"));
+        db.simulateCrash();
+        try (OlapDb recovered = OlapDb.open(dir)) {
+            assertFalse(recovered.hasTable("kv"));
+            assertEquals(1, recovered.count("other"));
+        }
+    }
+
+    @Test
+    void drop_then_recreate_table_does_not_resurrect_old_rows_from_wal(@TempDir Path dir) {
+        OlapDb db = OlapDb.open(dir);
+        db.createTable(kvSchema());
+        db.append("kv", row("old", 1L));
+        db.dropTable("kv");
+        db.createTable(kvSchema());
+        db.append("kv", row("new", 2L));
+        db.simulateCrash();
+        try (OlapDb recovered = OlapDb.open(dir)) {
+            assertEquals(1, recovered.count("kv"));
+            assertEquals("new", recovered.query("SELECT k FROM kv").get(0).get("k"));
+        }
+    }
+
+    private static String hex(String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) sb.append(String.format("%02x", b & 0xFF));
+        return sb.toString();
+    }
 }

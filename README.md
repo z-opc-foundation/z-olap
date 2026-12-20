@@ -11,7 +11,7 @@
 
 - **表模型**：`STRING / LONG / DOUBLE / BOOLEAN / TIMESTAMP` 五类列，列可设 `NOT NULL`，写入时整批校验并做类型收敛（coerce）。
 - **时间分区**：可选分区列（必须为 `LONG` 或 `TIMESTAMP`）与分区毫秒宽度（默认 1 小时），分区起点 = `floorDiv(ts, millis) * millis`。
-- **WAL 持久化**：`wal.log` 帧格式 `[magic][len][crc32][payload]`，每批写入先落 WAL 再进内存；打开时自动重放并截断崩溃产生的半截/损坏尾帧。`OlapDb.open(dir, true)` 开启 fsync。
+- **WAL 持久化**：`wal.log` 帧格式 `[magic][seq][len][crc32][payload]`，每批写入先落 WAL 再进内存；打开时自动重放并截断崩溃产生的半截/损坏尾帧。段文件记录已持久化的最大 `seq`，flush/compact 中途崩溃不会重复计数。`OlapDb.open(dir, true)` 开启 fsync。
 - **列式压缩段**：`tables/t-<hex>/seg-*.zol`，段内按列存储，列 payload 带 CRC32 校验，文件原子写入（tmp + move）。
   - `STRING`：字典编码 + varint 索引
   - `LONG / TIMESTAMP`：首值定长 8 字节 + 后续 zigzag varint 差值
@@ -106,8 +106,8 @@ FROM 表
 ```
 
 - 写入链路：`append/appendBatch` 整批校验 → 写 WAL → 进内存分区；`flush()` 将内存行按分区写为列式段（fsync 可选）→ 截断 WAL；`close()` 自动 `flush()`。
-- 崩溃恢复：启动读 `catalog.dat` → 扫描段元数据 → 重放 `wal.log`；尾部半截或 CRC 不匹配的帧被截断，之前的完整帧保留。
-- 保留清理：`deletePartitionsBefore` 先 `flush()` 再删除整分区段文件，确保不会从 WAL 复活。
+- 崩溃恢复：启动读 `catalog.dat` → 扫描段元数据（按 `supersedes` 清理 compact 遗留旧段、删除 `.tmp` 残留）→ 重放 `wal.log`（跳过 seq 已落盘的帧）；尾部半截或 CRC 不匹配的帧被截断，之前的完整帧保留；已删表的 WAL 帧视作有效并跳过。
+- 保留清理：`deletePartitionsBefore` 先 `flush()` 再删段文件后移内存状态，确保不会从 WAL 复活。
 
 ## 独立服务端与远程客户端
 
@@ -121,10 +121,13 @@ java -jar z-olap-server/target/z-olap-server-1.0.0.jar
 
 # 环境变量旋钮
 ZOLAP_HOST=0.0.0.0 ZOLAP_PORT=9200 ZOLAP_DATA_DIR=/data/z-olap ZOLAP_SYNC=true \
+  ZOLAP_AUTH_TOKEN=change-me ZOLAP_MAX_BODY_BYTES=33554432 \
   java -jar z-olap-server/target/z-olap-server-1.0.0.jar
 ```
 
 - `ZOLAP_HOST` 默认回环 `127.0.0.1`（显式设 `0.0.0.0` 才对外暴露）；`ZOLAP_PORT` 默认 `9200`（`0` = 内核随机）；`ZOLAP_DATA_DIR` 默认 `/data/z-olap`；`ZOLAP_SYNC=true` 开启 WAL/段 fsync。
+- `ZOLAP_AUTH_TOKEN` 非空时，除 `/health` 外所有请求须带 `Authorization: Bearer <token>`，否则返回 `401`（附 `WWW-Authenticate: Bearer`）；`OlapClient` 对应构造 `new OlapClient(baseUrl, 5000, 60000, token)`。
+- `ZOLAP_MAX_BODY_BYTES` 请求体上限，默认 32 MiB，超限返回 `413`。
 - 端到端验证：`curl http://127.0.0.1:9200/health`；建表/写入/查询后重开进程数据仍在。
 
 ### HTTP 路由（`z-olap-server`）

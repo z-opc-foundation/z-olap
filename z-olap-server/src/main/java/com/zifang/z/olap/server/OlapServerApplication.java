@@ -18,6 +18,8 @@ import java.util.Properties;
  *   <li>{@code ZOLAP_PORT}（默认 {@code 9200}，{@code 0} = 内核随机）</li>
  *   <li>{@code ZOLAP_DATA_DIR}（默认 {@code /data/z-olap}）</li>
  *   <li>{@code ZOLAP_SYNC}（{@code true} 时 WAL 与段写入 fsync）</li>
+ *   <li>{@code ZOLAP_AUTH_TOKEN}（非空时除 /health 外需 {@code Authorization: Bearer <token>}）</li>
+ *   <li>{@code ZOLAP_MAX_BODY_BYTES}（请求体上限，默认 32 MiB）</li>
  * </ul>
  */
 public final class OlapServerApplication {
@@ -39,11 +41,23 @@ public final class OlapServerApplication {
         String dataDir = valueOr(env.get("ZOLAP_DATA_DIR"), DEFAULT_DATA_DIR).trim();
         if (dataDir.isEmpty()) dataDir = DEFAULT_DATA_DIR;
         boolean sync = Boolean.parseBoolean(valueOr(env.get("ZOLAP_SYNC"), "false").trim());
+        String authToken = env.get("ZOLAP_AUTH_TOKEN");
+        long maxBodyBytes = parseMaxBody(env.get("ZOLAP_MAX_BODY_BYTES"));
         String version = readVersion();
 
         Olap db = OlapDb.open(Path.of(dataDir), sync);
-        OlapHttpServer http = new OlapHttpServer(db, dataDir, version, System.currentTimeMillis());
-        HttpServer server = http.start(host, port);
+        OlapHttpServer http = new OlapHttpServer(db, dataDir, version, System.currentTimeMillis(),
+                authToken, maxBodyBytes);
+        HttpServer server;
+        try {
+            server = http.start(host, port);
+        } catch (IOException | RuntimeException e) {
+            try {
+                db.close();
+            } catch (RuntimeException ignored) {
+            }
+            throw e;
+        }
         int bound = http.port();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -79,8 +93,7 @@ public final class OlapServerApplication {
         }
     }
 
-    static int parsePort(String raw) {
-        String v = valueOr(raw, String.valueOf(DEFAULT_PORT)).trim();
+    static int parsePort(String raw) {        String v = valueOr(raw, String.valueOf(DEFAULT_PORT)).trim();
         int port;
         try {
             port = Integer.parseInt(v);
@@ -91,6 +104,18 @@ public final class OlapServerApplication {
             throw new IllegalArgumentException("ZOLAP_PORT 越界(0-65535): " + port);
         }
         return port;
+    }
+
+    static long parseMaxBody(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return OlapHttpServer.DEFAULT_MAX_BODY_BYTES;
+        long v;
+        try {
+            v = Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("ZOLAP_MAX_BODY_BYTES 不是整数: \"" + raw + "\"");
+        }
+        if (v <= 0) throw new IllegalArgumentException("ZOLAP_MAX_BODY_BYTES 必须为正数: " + v);
+        return v;
     }
 
     static String normalizeHost(String host) {

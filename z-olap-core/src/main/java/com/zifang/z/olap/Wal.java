@@ -16,30 +16,37 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.zip.CRC32;
 
 /**
- * 追加写 WAL：帧格式 [magic][payloadLen][crc32][payload]。
- * 打开时重放并截断崩溃产生的半截/损坏尾帧。
+ * 追加写 WAL：帧格式 [magic][seq][payloadLen][crc32][payload]。
+ * 打开时重放并截断崩溃产生的半截/损坏尾帧；seq 单调递增，段文件记录已持久化的最大 seq，
+ * 重放时跳过 seq 不大于段记录值的帧，保证 flush/compact 中途崩溃不重复计数。
  */
 final class Wal implements Closeable {
-    static final int MAGIC = 0x5A4F4C57; // ZOLW
+    static final int MAGIC = 0x5A4F4C58; // ZOLX
     private static final int MAX_FRAME = 256 * 1024 * 1024;
+    private static final int FRAME_HEADER = 20;
 
     private final Path file;
     private final boolean sync;
     private OutputStream out;
     private long bytes;
+    private long seq;
 
-    Wal(Path file, boolean sync) {
+    Wal(Path file, boolean sync, long initialSeq) {
         this.file = file;
         this.sync = sync;
+        this.seq = Math.max(0L, initialSeq);
     }
 
     long bytes() {
         return bytes;
+    }
+
+    long seq() {
+        return seq;
     }
 
     void append(TableSchema schema, List<Object[]> rows) {
@@ -52,21 +59,20 @@ final class Wal implements Closeable {
                 Files.createDirectories(file.getParent());
                 out = new BufferedOutputStream(new FileOutputStream(file.toFile(), true), 64 * 1024);
             }
+            long frameSeq = ++seq;
             DataOutputStream d = new DataOutputStream(out);
             d.writeInt(MAGIC);
+            d.writeLong(frameSeq);
             d.writeInt(payload.length);
             d.writeInt((int) crc.getValue());
             d.write(payload);
             d.flush();
-            if (sync && out instanceof BufferedOutputStream bo) {
-                // FileOutputStream 的 FD 在 BufferedOutputStream 下不可直达；走 flush 后 fsync 由 close 或单独通道保证
-                bo.flush();
-            }
-            bytes += 12L + payload.length;
+            bytes += FRAME_HEADER + payload.length;
             if (sync) {
                 forceFile();
             }
         } catch (IOException e) {
+            seq--;
             throw new OlapException("写 WAL 失败: " + file, e);
         }
     }
@@ -117,10 +123,15 @@ final class Wal implements Closeable {
         return bos.toByteArray();
     }
 
+    /** 帧重放回调：seq 单调递增，供上层按「已落盘 seq」去重。 */
+    interface FrameSink {
+        void accept(long seq, TableSchema schema, List<Object[]> rows);
+    }
+
     /**
      * 重放 WAL 到内存表，返回有效字节数并截断尾部的半截/损坏帧。
      */
-    long replay(Function<String, TableSchema> schemas, BiConsumer<TableSchema, List<Object[]>> sink) {
+    long replay(Function<String, TableSchema> schemas, FrameSink sink) {
         if (!Files.exists(file)) return 0;
         long lastGood = 0;
         try (InputStream raw = Files.newInputStream(file);
@@ -132,15 +143,17 @@ final class Wal implements Closeable {
                 } catch (EOFException e) {
                     break;
                 }
+                long frameSeq;
                 int payloadLen;
                 int expectedCrc;
                 try {
+                    frameSeq = in.readLong();
                     payloadLen = in.readInt();
                     expectedCrc = in.readInt();
                 } catch (EOFException e) {
                     break;
                 }
-                if (magic != MAGIC || payloadLen < 0 || payloadLen > MAX_FRAME) {
+                if (magic != MAGIC || frameSeq <= 0 || payloadLen < 0 || payloadLen > MAX_FRAME) {
                     break;
                 }
                 byte[] payload = new byte[payloadLen];
@@ -153,17 +166,17 @@ final class Wal implements Closeable {
                 if ((int) crc.getValue() != expectedCrc) {
                     break;
                 }
-                TableSchema schema;
-                List<Object[]> rows;
+                Decoded decoded;
                 try {
-                    Decoded decoded = decodePayload(payload, schemas);
-                    schema = decoded.schema;
-                    rows = decoded.rows;
+                    decoded = decodePayload(payload, schemas);
                 } catch (RuntimeException | IOException e) {
                     break;
                 }
-                sink.accept(schema, rows);
-                lastGood += 12L + payloadLen;
+                if (decoded != null) {
+                    sink.accept(frameSeq, decoded.schema, decoded.rows);
+                }
+                if (frameSeq > seq) seq = frameSeq;
+                lastGood += FRAME_HEADER + payloadLen;
             }
         } catch (IOException e) {
             throw new OlapException("读 WAL 失败: " + file, e);
@@ -197,7 +210,10 @@ final class Wal implements Closeable {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
         String table = Binary.readString(in);
         TableSchema schema = table == null ? null : schemas.apply(table);
-        if (schema == null) throw new IOException("WAL 中的表不存在: " + table);
+        if (schema == null) {
+            // 表已被删除：该帧视作有效但无落点，跳过而不是当作损坏截断后续帧
+            return null;
+        }
         int rowCount = in.readInt();
         if (rowCount < 0) throw new IOException("WAL 行数非法");
         List<Object[]> rows = new ArrayList<>(rowCount);

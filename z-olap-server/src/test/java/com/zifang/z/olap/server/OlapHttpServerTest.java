@@ -66,6 +66,62 @@ class OlapHttpServerTest {
     }
 
     @Test
+    void bearer_token_auth_guards_everything_but_health() throws Exception {
+        Olap authDb = OlapDb.inMemory();
+        OlapHttpServer http = new OlapHttpServer(authDb, "/tmp/zolap-auth", "1.0.0",
+                System.currentTimeMillis(), "s3cret", OlapHttpServer.DEFAULT_MAX_BODY_BYTES);
+        com.sun.net.httpserver.HttpServer authServer = http.start("127.0.0.1", 0);
+        String authBase = "http://127.0.0.1:" + http.port();
+        try {
+            HttpURLConnection health = (HttpURLConnection) new URL(authBase + "/health").openConnection();
+            assertEquals(200, health.getResponseCode());
+            health.disconnect();
+
+            HttpURLConnection noToken = (HttpURLConnection) new URL(authBase + "/tables").openConnection();
+            assertEquals(401, noToken.getResponseCode());
+            assertEquals("Bearer", noToken.getHeaderField("WWW-Authenticate"));
+            noToken.disconnect();
+
+            HttpURLConnection badToken = (HttpURLConnection) new URL(authBase + "/tables").openConnection();
+            badToken.setRequestProperty("Authorization", "Bearer wrong");
+            assertEquals(401, badToken.getResponseCode());
+            badToken.disconnect();
+
+            HttpURLConnection good = (HttpURLConnection) new URL(authBase + "/tables").openConnection();
+            good.setRequestProperty("Authorization", "Bearer s3cret");
+            assertEquals(200, good.getResponseCode());
+            good.disconnect();
+        } finally {
+            authServer.stop(0);
+            authDb.close();
+        }
+    }
+
+    @Test
+    void oversized_request_body_is_rejected_with_413() throws Exception {
+        Olap smallDb = OlapDb.inMemory();
+        OlapHttpServer http = new OlapHttpServer(smallDb, "/tmp/zolap-small", "1.0.0",
+                System.currentTimeMillis(), null, 32);
+        com.sun.net.httpserver.HttpServer smallServer = http.start("127.0.0.1", 0);
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + http.port() + "/query")
+                    .openConnection();
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            byte[] body = ("{\"sql\":\"" + "x".repeat(200) + "\"}").getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(body.length);
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body);
+            }
+            assertEquals(413, c.getResponseCode());
+            c.disconnect();
+        } finally {
+            smallServer.stop(0);
+            smallDb.close();
+        }
+    }
+
+    @Test
     void create_table_write_query_and_stats() throws Exception {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("name", "kv");

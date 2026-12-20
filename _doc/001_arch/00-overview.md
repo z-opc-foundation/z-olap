@@ -55,7 +55,7 @@ z-olap/
 ### 3.2 写入与 WAL `Wal`
 
 - `append(table, row)` / `appendBatch(table, rows)`：整批先校验（未知列、重复列、非空列缺失、类型收敛、分区列非空），再写 WAL，再进内存分区。
-- WAL 帧 `[magic][payloadLen][crc32][payload]`；启动重放时截断尾部半截/损坏帧。
+- WAL 帧 `[magic][seq][payloadLen][crc32][payload]`；启动重放时截断尾部半截/损坏帧，并跳过 seq 不大于段文件记录值（`persistedSeq`）的帧，flush/compact 中途崩溃不重复计数；已删表的帧跳过不截断后续帧。
 - `sync=true` 时 WAL 追加与段/catalog 写入走 fsync。
 
 ### 3.3 列式段 `SegmentCodec`

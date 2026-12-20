@@ -120,4 +120,25 @@ class OlapClientTest {
         assertEquals("ok", client.health().get("status"));
         assertTrue(client.instance().containsKey("uptime_ms"));
     }
+
+    @Test
+    void client_sends_bearer_token_when_configured() throws Exception {
+        Olap authDb = OlapDb.inMemory();
+        OlapHttpServer http = new OlapHttpServer(authDb, "/tmp/zolap-client-auth", "1.0.0",
+                System.currentTimeMillis(), "tok-123", OlapHttpServer.DEFAULT_MAX_BODY_BYTES);
+        com.sun.net.httpserver.HttpServer authServer = http.start("127.0.0.1", 0);
+        String base = "http://127.0.0.1:" + http.port();
+        OlapClient noAuth = new OlapClient(base);
+        OlapClient withAuth = new OlapClient(base, 5000, 60000, "tok-123");
+        try {
+            assertThrows(OlapException.class, noAuth::tables);
+            assertEquals(List.of(), withAuth.tables());
+            assertEquals("ok", noAuth.health().get("status"));
+        } finally {
+            noAuth.close();
+            withAuth.close();
+            authServer.stop(0);
+            authDb.close();
+        }
+    }
 }

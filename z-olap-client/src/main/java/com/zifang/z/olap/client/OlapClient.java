@@ -32,13 +32,18 @@ public final class OlapClient implements Olap {
     private final String baseUrl;
     private final int connectTimeoutMs;
     private final int readTimeoutMs;
+    private final String authToken;
     private volatile boolean closed;
 
     public OlapClient(String baseUrl) {
-        this(baseUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS);
+        this(baseUrl, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS, null);
     }
 
     public OlapClient(String baseUrl, int connectTimeoutMs, int readTimeoutMs) {
+        this(baseUrl, connectTimeoutMs, readTimeoutMs, null);
+    }
+
+    public OlapClient(String baseUrl, int connectTimeoutMs, int readTimeoutMs, String authToken) {
         if (baseUrl == null || baseUrl.trim().isEmpty()) {
             throw new IllegalArgumentException("baseUrl 不能为空");
         }
@@ -46,6 +51,8 @@ public final class OlapClient implements Olap {
         this.baseUrl = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
         this.connectTimeoutMs = connectTimeoutMs;
         this.readTimeoutMs = readTimeoutMs;
+        String token = authToken == null ? "" : authToken.trim();
+        this.authToken = token.isEmpty() ? null : token;
     }
 
     /** 工厂：返回指向 {@code http://host:port} 的客户端。 */
@@ -238,6 +245,9 @@ public final class OlapClient implements Olap {
             conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("Accept", "application/json");
+            if (authToken != null) {
+                conn.setRequestProperty("Authorization", "Bearer " + authToken);
+            }
             if (jsonBody != null) {
                 byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
                 conn.setDoOutput(true);

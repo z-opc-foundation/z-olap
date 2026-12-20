@@ -16,10 +16,13 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -54,6 +57,10 @@ public final class OlapDb implements Olap, AutoCloseable {
         final Path dir;
         final TreeMap<Long, List<Object[]>> mem = new TreeMap<>();
         final TreeMap<Long, List<SegmentCodec.SegmentMeta>> segments = new TreeMap<>();
+        /** 分区 → 已落盘段覆盖的最大 WAL seq（重放时跳过 seq 不大于它的行，避免 flush 中途崩溃重复）。 */
+        final Map<Long, Long> persistedSeq = new HashMap<>();
+        /** 分区 → 内存行覆盖的最大 WAL seq（flush 写段时记为段 walSeq）。 */
+        final Map<Long, Long> memSeq = new HashMap<>();
 
         TableData(TableSchema schema, Path dir) {
             this.schema = schema;
@@ -117,7 +124,7 @@ public final class OlapDb implements Olap, AutoCloseable {
             loadCatalog();
             if (!memory) {
                 loadSegments();
-                wal = new Wal(walFile, sync);
+                wal = new Wal(walFile, sync, maxPersistedSeq());
                 wal.replay(this::tableSchemaOrNull, this::appendReplayed);
             }
         } catch (RuntimeException e) {
@@ -187,15 +194,22 @@ public final class OlapDb implements Olap, AutoCloseable {
             throw new OlapException("表已存在: " + schema.name());
         }
         Path tableDir = memory ? null : segmentsRoot.resolve("t-" + hex(key));
-        TableData td = new TableData(schema, tableDir);
-        tables.put(key, td);
         if (!memory) {
             try {
                 Files.createDirectories(tableDir);
             } catch (IOException e) {
                 throw new OlapException("创建表目录失败: " + tableDir, e);
             }
-            saveCatalog();
+        }
+        TableData td = new TableData(schema, tableDir);
+        tables.put(key, td);
+        if (!memory) {
+            try {
+                saveCatalog();
+            } catch (RuntimeException e) {
+                tables.remove(key);
+                throw e;
+            }
         }
     }
 
@@ -209,11 +223,13 @@ public final class OlapDb implements Olap, AutoCloseable {
     public synchronized void dropTable(String table) {
         ensureOpen();
         String key = norm(table);
+        if (!tables.containsKey(key)) throw new OlapException("表不存在: " + table);
+        // 先 flush 截断 WAL，避免删表后遗留该表的旧帧在重名重建时被重放
+        if (!memory) flush();
         TableData td = tables.remove(key);
-        if (td == null) throw new OlapException("表不存在: " + table);
-        if (!memory && td.dir != null) {
-            deleteRecursively(td.dir);
+        if (!memory) {
             saveCatalog();
+            if (td.dir != null) deleteRecursively(td.dir);
         }
     }
 
@@ -304,8 +320,11 @@ public final class OlapDb implements Olap, AutoCloseable {
         if (!memory) {
             wal.append(td.schema, converted);
         }
+        long frameSeq = memory ? 0L : wal.seq();
         for (int i = 0; i < converted.size(); i++) {
-            td.mem.computeIfAbsent(partitions.get(i), k -> new ArrayList<>()).add(converted.get(i));
+            long part = partitions.get(i);
+            td.mem.computeIfAbsent(part, k -> new ArrayList<>()).add(converted.get(i));
+            if (frameSeq > 0) td.memSeq.merge(part, frameSeq, Math::max);
         }
         stats.ingestedRows += converted.size();
         return converted.size();
@@ -344,9 +363,13 @@ public final class OlapDb implements Olap, AutoCloseable {
         for (Map.Entry<Long, List<Object[]>> e : td.mem.entrySet()) {
             List<Object[]> rows = e.getValue();
             if (rows.isEmpty()) continue;
-            Path file = nextSegmentFile(td, e.getKey());
-            SegmentCodec.SegmentMeta meta = SegmentCodec.write(file, e.getKey(), td.schema, rows, sync);
-            td.segments.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(meta);
+            long part = e.getKey();
+            long walSeq = td.memSeq.getOrDefault(part, 0L);
+            Path file = nextSegmentFile(td, part);
+            SegmentCodec.SegmentMeta meta = SegmentCodec.write(file, part, td.schema, rows, sync, walSeq, List.of());
+            td.segments.computeIfAbsent(part, k -> new ArrayList<>()).add(meta);
+            td.persistedSeq.merge(part, walSeq, Math::max);
+            td.memSeq.remove(part);
             rows.clear();
             wrote = true;
         }
@@ -378,10 +401,16 @@ public final class OlapDb implements Olap, AutoCloseable {
                     allRows.add(row);
                 }
             }
-            Path file = nextSegmentFile(td, e.getKey());
-            SegmentCodec.SegmentMeta merged = SegmentCodec.write(file, e.getKey(), td.schema, allRows, sync);
             List<Path> old = new ArrayList<>();
-            for (SegmentCodec.SegmentMeta meta : list) old.add(meta.file);
+            List<String> oldNames = new ArrayList<>();
+            for (SegmentCodec.SegmentMeta meta : list) {
+                old.add(meta.file);
+                oldNames.add(meta.file.getFileName().toString());
+            }
+            Path file = nextSegmentFile(td, e.getKey());
+            long walSeq = td.persistedSeq.getOrDefault(e.getKey(), 0L);
+            SegmentCodec.SegmentMeta merged =
+                    SegmentCodec.write(file, e.getKey(), td.schema, allRows, sync, walSeq, oldNames);
             List<SegmentCodec.SegmentMeta> replacement = new ArrayList<>();
             replacement.add(merged);
             e.setValue(replacement);
@@ -404,9 +433,9 @@ public final class OlapDb implements Olap, AutoCloseable {
         for (Long key : td.mem.keySet()) if (key < cutoffMillis) keys.add(key);
         for (Long key : td.segments.keySet()) if (key < cutoffMillis && !keys.contains(key)) keys.add(key);
         for (Long key : keys) {
-            td.mem.remove(key);
-            List<SegmentCodec.SegmentMeta> metas = td.segments.remove(key);
+            List<SegmentCodec.SegmentMeta> metas = td.segments.get(key);
             if (metas != null) {
+                // 先删文件（持久化动作），崩溃后不会因段文件仍在而复活分区
                 for (SegmentCodec.SegmentMeta meta : metas) {
                     try {
                         Files.deleteIfExists(meta.file);
@@ -414,6 +443,10 @@ public final class OlapDb implements Olap, AutoCloseable {
                     }
                 }
             }
+            td.mem.remove(key);
+            td.memSeq.remove(key);
+            td.persistedSeq.remove(key);
+            td.segments.remove(key);
             removed++;
         }
         return removed;
@@ -458,13 +491,23 @@ public final class OlapDb implements Olap, AutoCloseable {
         return td == null ? null : td.schema;
     }
 
-    private void appendReplayed(TableSchema schema, List<Object[]> rows) {
+    private void appendReplayed(long frameSeq, TableSchema schema, List<Object[]> rows) {
         TableData td = tables.get(norm(schema.name()));
         if (td == null) return;
         for (Object[] row : rows) {
             long partition = partitionOf(td.schema, row);
+            if (frameSeq <= td.persistedSeq.getOrDefault(partition, 0L)) continue;
             td.mem.computeIfAbsent(partition, k -> new ArrayList<>()).add(row);
+            td.memSeq.merge(partition, frameSeq, Math::max);
         }
+    }
+
+    private long maxPersistedSeq() {
+        long max = 0;
+        for (TableData td : tables.values()) {
+            for (long s : td.persistedSeq.values()) max = Math.max(max, s);
+        }
+        return max;
     }
 
     private TableData requireTableData(String table) {
@@ -565,14 +608,44 @@ public final class OlapDb implements Olap, AutoCloseable {
         for (TableData td : tables.values()) {
             if (td.dir == null || !Files.isDirectory(td.dir)) continue;
             try (Stream<Path> stream = Files.list(td.dir)) {
-                List<Path> files = stream
+                List<Path> entries = stream.toList();
+                for (Path p : entries) {
+                    if (p.getFileName().toString().endsWith(".zol.tmp")) {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+                List<Path> files = entries.stream()
                         .filter(p -> p.getFileName().toString().startsWith("seg-")
                                 && p.getFileName().toString().endsWith(".zol"))
                         .sorted(Comparator.comparing(p -> p.getFileName().toString()))
                         .toList();
+                Map<String, SegmentCodec.SegmentMeta> byName = new HashMap<>();
+                List<SegmentCodec.SegmentMeta> all = new ArrayList<>();
                 for (Path file : files) {
                     SegmentCodec.SegmentMeta meta = SegmentCodec.readMeta(file, td.schema);
+                    all.add(meta);
+                    byName.put(file.getFileName().toString(), meta);
+                }
+                Set<String> superseded = new HashSet<>();
+                for (SegmentCodec.SegmentMeta meta : all) superseded.addAll(meta.supersedes);
+                // 压缩崩溃遗留：新段已落盘但旧段未删，按 supersedes 关系只保留新段并清理旧段
+                for (SegmentCodec.SegmentMeta meta : all) {
+                    String name = meta.file.getFileName().toString();
+                    if (superseded.contains(name)) continue;
                     td.segments.computeIfAbsent(meta.partitionStart, k -> new ArrayList<>()).add(meta);
+                    td.persistedSeq.merge(meta.partitionStart, meta.walSeq, Math::max);
+                }
+                for (String name : superseded) {
+                    SegmentCodec.SegmentMeta old = byName.get(name);
+                    if (old != null) {
+                        try {
+                            Files.deleteIfExists(old.file);
+                        } catch (IOException ignored) {
+                        }
+                    }
                 }
             } catch (IOException e) {
                 throw new OlapException("扫描段目录失败: " + td.dir, e);

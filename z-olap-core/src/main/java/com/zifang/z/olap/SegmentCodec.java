@@ -29,7 +29,7 @@ import java.util.zip.CRC32;
  */
 final class SegmentCodec {
     static final int MAGIC = 0x5A4F4C31; // ZOL1
-    static final int VERSION = 1;
+    static final int VERSION = 2;
 
     enum Encoding {
         PLAIN(0), DICT(1), DELTA(2), BITMAP(3), DOUBLE(4);
@@ -75,14 +75,19 @@ final class SegmentCodec {
         final int rowCount;
         final List<ColumnMeta> columns;
         final long fileBytes;
+        final long walSeq;
+        final List<String> supersedes;
         private Object[][] data;
 
-        SegmentMeta(Path file, long partitionStart, int rowCount, List<ColumnMeta> columns, long fileBytes) {
+        SegmentMeta(Path file, long partitionStart, int rowCount, List<ColumnMeta> columns, long fileBytes,
+                    long walSeq, List<String> supersedes) {
             this.file = file;
             this.partitionStart = partitionStart;
             this.rowCount = rowCount;
             this.columns = columns;
             this.fileBytes = fileBytes;
+            this.walSeq = walSeq;
+            this.supersedes = supersedes == null ? List.of() : List.copyOf(supersedes);
         }
 
         Object[][] data(TableSchema schema) {
@@ -97,7 +102,8 @@ final class SegmentCodec {
     private SegmentCodec() {
     }
 
-    static SegmentMeta write(Path file, long partitionStart, TableSchema schema, List<Object[]> rows, boolean sync) {
+    static SegmentMeta write(Path file, long partitionStart, TableSchema schema, List<Object[]> rows, boolean sync,
+                             long walSeq, List<String> supersedes) {
         int rowCount = rows.size();
         if (rowCount == 0) throw new OlapException("不能写入空段");
         int columnCount = schema.columns().size();
@@ -134,6 +140,10 @@ final class SegmentCodec {
                 out.writeLong(partitionStart);
                 out.writeInt(rowCount);
                 out.writeInt(columnCount);
+                out.writeLong(walSeq);
+                List<String> sup = supersedes == null ? List.of() : supersedes;
+                out.writeInt(sup.size());
+                for (String name : sup) Binary.writeString(out, name);
                 for (int c = 0; c < columnCount; c++) {
                     ColumnDef def = schema.columns().get(c);
                     ColumnMeta m = metas.get(c);
@@ -163,7 +173,8 @@ final class SegmentCodec {
             } catch (IOException e) {
                 Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
             }
-            return new SegmentMeta(file, partitionStart, rowCount, metas, Files.size(file));
+            if (sync) syncDirectory(file.toAbsolutePath().getParent());
+            return new SegmentMeta(file, partitionStart, rowCount, metas, Files.size(file), walSeq, supersedes);
         } catch (IOException e) {
             throw new OlapException("写列式段失败: " + file, e);
         }
@@ -182,6 +193,11 @@ final class SegmentCodec {
             if (columnCount != schema.columns().size()) {
                 throw new OlapException("段列数与表结构不一致: " + file);
             }
+            long walSeq = in.readLong();
+            int supCount = in.readInt();
+            if (supCount < 0) throw new OlapException("段 supersedes 数量非法: " + file);
+            List<String> supersedes = new ArrayList<>(supCount);
+            for (int i = 0; i < supCount; i++) supersedes.add(Binary.readString(in));
             List<ColumnMeta> metas = new ArrayList<>(columnCount);
             for (int c = 0; c < columnCount; c++) {
                 String name = Binary.readString(in);
@@ -205,9 +221,17 @@ final class SegmentCodec {
                 metas.add(new ColumnMeta(Encoding.of(encCode), nullCount, hasStats, min, max,
                         payloadLen, payloadCrc));
             }
-            return new SegmentMeta(file, partitionStart, rowCount, metas, Files.size(file));
+            return new SegmentMeta(file, partitionStart, rowCount, metas, Files.size(file), walSeq, supersedes);
         } catch (IOException e) {
             throw new OlapException("读列式段元数据失败: " + file, e);
+        }
+    }
+
+    private static void syncDirectory(Path dir) {
+        if (dir == null) return;
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException ignored) {
         }
     }
 
@@ -224,6 +248,9 @@ final class SegmentCodec {
             int rowCount = in.readInt();
             in.readInt();
             if (rowCount != meta.rowCount) throw new OlapException("段行数已变化: " + meta.file);
+            in.readLong();
+            int supCount = in.readInt();
+            for (int i = 0; i < supCount; i++) Binary.readString(in);
             for (int c = 0; c < columnCount; c++) {
                 Binary.readString(in);
                 in.readByte();
