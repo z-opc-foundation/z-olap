@@ -413,6 +413,36 @@ class OlapDbTest {
         }
     }
 
+    @Test
+    void auto_flush_persists_wal_and_writes_segments_in_background(@TempDir Path dir) throws Exception {
+        try (OlapDb db = OlapDb.open(dir)) {
+            db.createTable(kvSchema());
+            db.startAutoFlush(50L);
+            db.appendBatch("kv", List.of(row("a", 1L), row("b", 2L)));
+            long deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline && db.stats().segments() == 0) {
+                Thread.sleep(20);
+            }
+            assertTrue(db.stats().segments() >= 1, "background flush should write a segment");
+            assertEquals(0, db.stats().memoryRows());
+            assertEquals(0, db.stats().walBytes());
+        }
+    }
+
+    @Test
+    void max_query_result_rows_rejects_oversized_output() {
+        try (OlapDb db = OlapDb.inMemory()) {
+            db.createTable(kvSchema());
+            db.appendBatch("kv", List.of(row("a", 1L), row("b", 2L), row("c", 3L)));
+            db.setMaxQueryResultRows(2);
+            assertThrows(OlapException.class, () -> db.query("SELECT * FROM kv"));
+            assertEquals(2, db.query("SELECT * FROM kv LIMIT 2").size());
+            db.setMaxQueryResultRows(-1);
+            assertEquals(3, db.query("SELECT * FROM kv").size());
+            assertThrows(IllegalArgumentException.class, () -> db.setMaxQueryResultRows(0));
+        }
+    }
+
     private static String hex(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         StringBuilder sb = new StringBuilder();

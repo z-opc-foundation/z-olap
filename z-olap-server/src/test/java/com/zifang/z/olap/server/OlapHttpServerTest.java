@@ -63,6 +63,14 @@ class OlapHttpServerTest {
         assertTrue(text.contains("# TYPE z_olap_queries_total counter"), text);
         assertTrue(text.contains("z_olap_queries_total 0"), text);
         assertEquals(405, status("PUT", "/metrics", null));
+        // 405 也计入 HTTP 指标，且按方法/状态码分桶
+        HttpURLConnection again = (HttpURLConnection) new URL(base + "/metrics").openConnection();
+        assertEquals(200, again.getResponseCode());
+        String updated = new String(again.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        again.disconnect();
+        assertTrue(updated.contains("z_olap_http_requests_by_method_status_total{method=\"PUT\",code=\"405\"} 1"),
+                updated);
+        assertTrue(updated.contains("z_olap_http_errors_total 1"), updated);
     }
 
     @Test

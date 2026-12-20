@@ -51,6 +51,8 @@ public final class OlapDb implements Olap, AutoCloseable {
     private final OlapStatsRecorder stats = new OlapStatsRecorder();
     private Wal wal;
     private boolean closed;
+    private int maxQueryResultRows = -1;
+    private java.util.concurrent.ScheduledExecutorService flusher;
 
     static final class TableData {
         final TableSchema schema;
@@ -182,6 +184,38 @@ public final class OlapDb implements Olap, AutoCloseable {
 
     public static OlapDb inMemory() {
         return new OlapDb(null, true, false);
+    }
+
+    /** 设置查询结果最大行数上限（-1 表示不限）；超限抛 OlapException，防止大结果集 OOM。 */
+    public synchronized void setMaxQueryResultRows(int maxRows) {
+        if (maxRows != -1 && maxRows <= 0) throw new IllegalArgumentException("maxQueryResultRows 必须为正数或 -1");
+        this.maxQueryResultRows = maxRows;
+    }
+
+    /** 启动后台定时 flush（仅磁盘模式）；间隔必须为正数毫秒。 */
+    public synchronized void startAutoFlush(long intervalMillis) {
+        ensureOpen();
+        if (memory) return;
+        if (intervalMillis <= 0) throw new IllegalArgumentException("intervalMillis 必须为正数");
+        stopAutoFlush();
+        flusher = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "z-olap-auto-flush");
+            t.setDaemon(true);
+            return t;
+        });
+        flusher.scheduleWithFixedDelay(() -> {
+            try {
+                flush();
+            } catch (RuntimeException ignored) {
+            }
+        }, intervalMillis, intervalMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    public synchronized void stopAutoFlush() {
+        if (flusher != null) {
+            flusher.shutdownNow();
+            flusher = null;
+        }
     }
 
     // ------------------------------------------------------------ DDL / 表管理
@@ -457,7 +491,12 @@ public final class OlapDb implements Olap, AutoCloseable {
     public synchronized List<Map<String, Object>> query(String sql) {
         ensureOpen();
         stats.queries++;
-        return SqlEngine.execute(this, sql, stats);
+        List<Map<String, Object>> out = SqlEngine.execute(this, sql, stats);
+        int limit = maxQueryResultRows;
+        if (limit > 0 && out.size() > limit) {
+            throw new OlapException("查询结果行数 " + out.size() + " 超过上限 " + limit);
+        }
+        return out;
     }
 
     public synchronized OlapStats stats() {
@@ -599,8 +638,17 @@ public final class OlapDb implements Olap, AutoCloseable {
             } catch (IOException e) {
                 Files.move(tmp, catalogFile, StandardCopyOption.REPLACE_EXISTING);
             }
+            if (sync) syncDirectory(dir);
         } catch (IOException e) {
             throw new OlapException("写 catalog 失败: " + catalogFile, e);
+        }
+    }
+
+    private static void syncDirectory(Path dir) {
+        if (dir == null) return;
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException ignored) {
         }
     }
 
@@ -669,6 +717,7 @@ public final class OlapDb implements Olap, AutoCloseable {
     @Override
     public synchronized void close() {
         if (closed) return;
+        stopAutoFlush();
         try {
             flush();
         } catch (RuntimeException ignored) {

@@ -128,6 +128,7 @@ ZOLAP_HOST=0.0.0.0 ZOLAP_PORT=9200 ZOLAP_DATA_DIR=/data/z-olap ZOLAP_SYNC=true \
 - `ZOLAP_HOST` 默认回环 `127.0.0.1`（显式设 `0.0.0.0` 才对外暴露）；`ZOLAP_PORT` 默认 `9200`（`0` = 内核随机）；`ZOLAP_DATA_DIR` 默认 `/data/z-olap`；`ZOLAP_SYNC=true` 开启 WAL/段 fsync。
 - `ZOLAP_AUTH_TOKEN` 非空时，除 `/health` 外所有请求须带 `Authorization: Bearer <token>`，否则返回 `401`（附 `WWW-Authenticate: Bearer`）；`OlapClient` 对应构造 `new OlapClient(baseUrl, 5000, 60000, token)`。
 - `ZOLAP_MAX_BODY_BYTES` 请求体上限，默认 32 MiB，超限返回 `413`。
+- `ZOLAP_HTTP_THREADS` HTTP 工作线程数（默认 8）；`ZOLAP_AUTO_FLUSH_MS` 后台定时 flush 间隔（默认关闭，Docker 镜像默认 60000）；`ZOLAP_MAX_QUERY_ROWS` 查询结果行数上限（默认不限，超限抛错）。
 - 端到端验证：`curl http://127.0.0.1:9200/health`；建表/写入/查询后重开进程数据仍在。
 
 ### HTTP 路由（`z-olap-server`）
@@ -146,7 +147,7 @@ ZOLAP_HOST=0.0.0.0 ZOLAP_PORT=9200 ZOLAP_DATA_DIR=/data/z-olap ZOLAP_SYNC=true \
 | `POST` | `/flush` | 全库落盘 |
 | `POST` | `/query` | SQL 查询（`{"sql":"..."}`，返回 `columns/row_count/rows`） |
 | `GET` | `/stats` | 运行统计 |
-| `GET` | `/metrics` | Prometheus 文本格式指标（`text/plain; version=0.0.4`） |
+| `GET` | `/metrics` | Prometheus 文本格式指标（`text/plain; version=0.0.4`），含 `OlapStats` 与 HTTP 请求数/错误数/耗时/在途数/按方法与状态码分桶 |
 
 ### Java 客户端
 

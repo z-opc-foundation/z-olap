@@ -38,7 +38,8 @@ z-olap/
 │   └── src/main/java/com/zifang/z/olap/server/
 │       ├── OlapServerApplication.java # 入口：环境变量装配 + shutdown hook
 │       ├── OlapHttpServer.java        # JDK HttpServer 路由：/tables /query /flush /stats /metrics 等
-│       └── PrometheusMetrics.java     # OlapStats → Prometheus 文本格式渲染
+│       ├── HttpMetrics.java           # HTTP 请求观测（总数/错误/耗时/在途/方法状态码分桶）
+│       └── PrometheusMetrics.java     # OlapStats + HTTP 指标 → Prometheus 文本格式渲染
 └── z-olap-client/                   # 远程客户端 SDK
     └── src/main/java/com/zifang/z/olap/client/
         └── OlapClient.java            # implements Olap，经 HTTP JSON 调服务端

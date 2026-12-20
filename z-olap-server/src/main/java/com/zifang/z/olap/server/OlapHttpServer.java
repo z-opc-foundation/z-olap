@@ -48,6 +48,8 @@ import java.util.concurrent.Executors;
 public final class OlapHttpServer {
 
     public static final long DEFAULT_MAX_BODY_BYTES = 32L * 1024 * 1024;
+    public static final int DEFAULT_HTTP_THREADS = 8;
+    private static final ThreadLocal<Integer> RESPONSE_STATUS = new ThreadLocal<>();
 
     private final Olap db;
     private final String dataDir;
@@ -55,16 +57,24 @@ public final class OlapHttpServer {
     private final long startedAtMillis;
     private final String authToken;
     private final long maxBodyBytes;
+    private final int httpThreads;
+    private final HttpMetrics httpMetrics = new HttpMetrics();
     private volatile int boundPort = -1;
 
     public OlapHttpServer(Olap db, String dataDir, String version, long startedAtMillis) {
-        this(db, dataDir, version, startedAtMillis, null, DEFAULT_MAX_BODY_BYTES);
+        this(db, dataDir, version, startedAtMillis, null, DEFAULT_MAX_BODY_BYTES, DEFAULT_HTTP_THREADS);
     }
 
     public OlapHttpServer(Olap db, String dataDir, String version, long startedAtMillis,
                           String authToken, long maxBodyBytes) {
+        this(db, dataDir, version, startedAtMillis, authToken, maxBodyBytes, DEFAULT_HTTP_THREADS);
+    }
+
+    public OlapHttpServer(Olap db, String dataDir, String version, long startedAtMillis,
+                          String authToken, long maxBodyBytes, int httpThreads) {
         if (db == null) throw new IllegalArgumentException("db 不能为空");
         if (maxBodyBytes <= 0) throw new IllegalArgumentException("maxBodyBytes 必须为正数");
+        if (httpThreads <= 0) throw new IllegalArgumentException("httpThreads 必须为正数");
         this.db = db;
         this.dataDir = dataDir;
         this.version = version;
@@ -72,6 +82,7 @@ public final class OlapHttpServer {
         String token = authToken == null ? "" : authToken.trim();
         this.authToken = token.isEmpty() ? null : token;
         this.maxBodyBytes = maxBodyBytes;
+        this.httpThreads = httpThreads;
     }
 
     /** 是否启用了 Bearer 鉴权。 */
@@ -86,7 +97,7 @@ public final class OlapHttpServer {
 
     public HttpServer start(String host, int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(host, port), 0);
-        ExecutorService executor = Executors.newFixedThreadPool(8, r -> {
+        ExecutorService executor = Executors.newFixedThreadPool(httpThreads, r -> {
             Thread t = new Thread(r, "z-olap-http");
             t.setDaemon(true);
             return t;
@@ -99,8 +110,11 @@ public final class OlapHttpServer {
     }
 
     private void handle(HttpExchange ex) throws IOException {
+        long startNanos = System.nanoTime();
+        httpMetrics.begin();
+        String method = ex.getRequestMethod().toUpperCase(Locale.ROOT);
+        RESPONSE_STATUS.remove();
         try {
-            String method = ex.getRequestMethod().toUpperCase(Locale.ROOT);
             String path = ex.getRequestURI().getPath();
             if (path.length() > 1 && path.endsWith("/")) path = path.substring(0, path.length() - 1);
             if (!path.equals("/health") && !authorized(ex)) {
@@ -120,6 +134,9 @@ public final class OlapHttpServer {
         } catch (Exception e) {
             sendError(ex, 500, "内部错误: " + e.getMessage());
         } finally {
+            Integer status = RESPONSE_STATUS.get();
+            RESPONSE_STATUS.remove();
+            httpMetrics.end(method, status == null ? 500 : status, System.nanoTime() - startNanos);
             ex.close();
         }
     }
@@ -165,7 +182,8 @@ public final class OlapHttpServer {
         }
         if (path.equals("/metrics")) {
             requireMethod(method, "GET");
-            text(ex, 200, "text/plain; version=0.0.4; charset=utf-8", PrometheusMetrics.render(db.stats()));
+            text(ex, 200, "text/plain; version=0.0.4; charset=utf-8",
+                    PrometheusMetrics.render(db.stats(), httpMetrics.snapshot()));
             return;
         }
         if (path.equals("/flush")) {
@@ -327,6 +345,7 @@ public final class OlapHttpServer {
     }
 
     private static void json(HttpExchange ex, int status, Object body) throws IOException {
+        RESPONSE_STATUS.set(status);
         byte[] bytes = Json.encode(body).getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
         ex.sendResponseHeaders(status, bytes.length);
@@ -336,6 +355,7 @@ public final class OlapHttpServer {
     }
 
     private static void text(HttpExchange ex, int status, String contentType, String body) throws IOException {
+        RESPONSE_STATUS.set(status);
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", contentType);
         ex.sendResponseHeaders(status, bytes.length);
