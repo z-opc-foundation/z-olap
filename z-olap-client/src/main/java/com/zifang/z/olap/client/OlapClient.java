@@ -1,6 +1,7 @@
 package com.zifang.z.olap.client;
 
 import com.zifang.z.olap.Olap;
+import com.zifang.util.core.lang.StringUtil;
 import com.zifang.z.olap.OlapDb;
 import com.zifang.z.olap.OlapException;
 import com.zifang.z.olap.OlapStats;
@@ -51,7 +52,7 @@ public final class OlapClient implements Olap {
         this.baseUrl = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
         this.connectTimeoutMs = connectTimeoutMs;
         this.readTimeoutMs = readTimeoutMs;
-        String token = authToken == null ? "" : authToken.trim();
+        String token = StringUtil.trimToEmpty(authToken);
         this.authToken = token.isEmpty() ? null : token;
     }
 
@@ -118,7 +119,7 @@ public final class OlapClient implements Olap {
     @Override
     public boolean hasTable(String table) {
         ensureOpen();
-        return tables().stream().anyMatch(t -> t.equalsIgnoreCase(table == null ? "" : table.trim()));
+        return tables().stream().anyMatch(t -> t.equalsIgnoreCase(StringUtil.trimToEmpty(table)));
     }
 
     @Override

@@ -1,6 +1,7 @@
 package com.zifang.z.olap.server;
 
 import com.sun.net.httpserver.HttpExchange;
+import com.zifang.util.core.lang.StringUtil;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import com.zifang.z.olap.Olap;
@@ -80,7 +81,7 @@ public final class OlapHttpServer {
         this.dataDir = dataDir;
         this.version = version;
         this.startedAtMillis = startedAtMillis;
-        String token = authToken == null ? "" : authToken.trim();
+        String token = StringUtil.trimToEmpty(authToken);
         this.authToken = token.isEmpty() ? null : token;
         this.maxBodyBytes = maxBodyBytes;
         this.httpThreads = httpThreads;

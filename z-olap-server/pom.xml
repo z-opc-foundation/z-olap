@@ -18,6 +18,11 @@
     <dependencies>
         <dependency>
             <groupId>io.github.yuku123</groupId>
+            <artifactId>z-util-core</artifactId>
+            <version>1.2.19</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.yuku123</groupId>
             <artifactId>z-olap-core</artifactId>
             <version>${project.version}</version>
         </dependency>

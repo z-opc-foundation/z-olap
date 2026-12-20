@@ -1,6 +1,7 @@
 package com.zifang.z.olap;
 
 import java.io.BufferedInputStream;
+import com.zifang.util.core.lang.StringUtil;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -763,7 +764,7 @@ public final class OlapDb implements Olap, AutoCloseable {
     }
 
     private static String norm(String s) {
-        return s == null ? "" : s.trim().toLowerCase(Locale.ROOT);
+        return StringUtil.trimToEmpty(s).toLowerCase(Locale.ROOT);
     }
 
     private static String hex(String s) {
