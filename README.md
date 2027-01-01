@@ -218,6 +218,7 @@ java -Xms1g -Xmx4g -cp z-olap-core/target/classes:z-olap-core/target/test-classe
 ## 文档目录
 
 - [_doc/001_arch/00-overview.md](_doc/001_arch/00-overview.md) — 项目总览、模块架构、核心能力与边界
+- [`_doc/003_script/`](_doc/003_script/) — 脚本与工具
 
 ## License
 
