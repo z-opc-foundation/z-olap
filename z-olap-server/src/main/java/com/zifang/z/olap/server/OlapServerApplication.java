@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Properties;
+import java.util.logging.Logger;
 
 /**
  * z-olap 独立服务端入口。
@@ -27,6 +28,8 @@ import java.util.Properties;
  * </ul>
  */
 public final class OlapServerApplication {
+
+    private static final Logger LOG = Logger.getLogger(OlapServerApplication.class.getName());
 
     public static final int DEFAULT_PORT = 9200;
     public static final String DEFAULT_HOST = "127.0.0.1";
@@ -79,7 +82,7 @@ public final class OlapServerApplication {
             }
         }, "z-olap-shutdown"));
 
-        System.out.println("z-olap server started on " + host + ":" + bound + " dataDir=" + dataDir);
+        LOG.info("z-olap server started on " + host + ":" + bound + " dataDir=" + dataDir);
         return new Boot(server, http, db, bound, dataDir);
     }
 
