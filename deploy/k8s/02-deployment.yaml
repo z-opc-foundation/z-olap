@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: z-olap
+  namespace: z-olap
+  labels:
+    app.kubernetes.io/name: z-olap
+    app.kubernetes.io/part-of: z-opc-foundation
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: z-olap
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: z-olap
+        app.kubernetes.io/part-of: z-opc-foundation
+    spec:
+      containers:
+        - name: z-olap
+          image: z-olap:20270102-ce3e078d61
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 9200
+              protocol: TCP
+          env:
+            - name: ZOLAP_HOST
+              value: "0.0.0.0"
+            - name: ZOLAP_PORT
+              value: "9200"
+            - name: ZOLAP_DATA_DIR
+              value: "/data/z-olap"
+            - name: ZOLAP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: z-olap-auth
+                  key: token
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 9200
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9200
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 9200
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data/z-olap
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: z-olap-data

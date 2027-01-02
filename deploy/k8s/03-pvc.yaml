@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: z-olap-data
+  namespace: z-olap
+  labels:
+    app.kubernetes.io/name: z-olap
+    app.kubernetes.io/part-of: z-opc-foundation
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
